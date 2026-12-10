@@ -253,6 +253,16 @@ fn rate_control(a: &mut Args, job: &EncodeJob) -> Result<(), String> {
     Ok(())
 }
 
+/// Disposition of an added subtitle: its kind, plus `default` for a resynced
+/// copy of a default track (`default+forced` = shown on its own).
+fn external_disposition(e: &ExternalSub) -> String {
+    match (e.default, e.kind.disposition()) {
+        (false, k) => k.to_string(),
+        (true, "0") => "default".into(),
+        (true, k) => format!("default+{k}"),
+    }
+}
+
 fn disposition_flags(flags: &[&str]) -> String {
     if flags.is_empty() {
         "0".into()
@@ -538,7 +548,7 @@ pub fn build(job: &EncodeJob) -> Result<Vec<OsString>, String> {
     for (j, e) in externals.iter().enumerate() {
         let i = subs.len() + j;
         a.kv(format!("-c:s:{i}"), if mp4 { "mov_text" } else { "srt" });
-        a.kv(format!("-disposition:s:{i}"), e.kind.disposition());
+        a.kv(format!("-disposition:s:{i}"), external_disposition(e));
     }
 
     if !job.video_only {
@@ -662,6 +672,7 @@ pub fn build_raw_mux(job: &EncodeJob, raw_video: &Path) -> Result<Vec<OsString>,
 /// streams in `cover.drop` aren't copied; `cover.embed` pictures go in as
 /// MKV attachments (the Matroska muxer would turn a copied cover into an
 /// ordinary video track) or MP4 `attached_pic` streams.
+#[cfg(test)]
 pub fn build_fix(
     p: &ProbeInfo,
     externals: &[ExternalSub],
@@ -670,7 +681,26 @@ pub fn build_fix(
     container: Container,
     output: &Path,
 ) -> Result<Vec<OsString>, String> {
-    let dropped = |i: usize| cover.drop.contains(&i);
+    build_fix_dropping(p, externals, &[], delays, cover, container, output)
+}
+
+/// [`build_fix`], leaving out the embedded subtitle streams in `drop_subs`
+/// (removed, or replaced by a resynced copy among `externals`).
+pub fn build_fix_dropping(
+    p: &ProbeInfo,
+    externals: &[ExternalSub],
+    drop_subs: &[usize],
+    delays: &[(usize, i64)],
+    cover: &crate::cover::Plan,
+    container: Container,
+    output: &Path,
+) -> Result<Vec<OsString>, String> {
+    let drop_subs: Vec<usize> = drop_subs
+        .iter()
+        .copied()
+        .filter(|i| p.subtitle_by_index(*i).is_some())
+        .collect();
+    let dropped = |i: usize| cover.drop.contains(&i) || drop_subs.contains(&i);
     let covers = &cover.embed;
     if output == p.path.as_path() {
         return Err("The output file would overwrite the input".into());
@@ -688,7 +718,7 @@ pub fn build_fix(
             .drop
             .iter()
             .any(|i| !covers.iter().any(|c| c.source == Some(*i)));
-    if ext.is_empty() && delays.is_empty() && !cover_change {
+    if ext.is_empty() && delays.is_empty() && !cover_change && drop_subs.is_empty() {
         return Err("Nothing to fix: no subtitle files, audio delay or cover art change".into());
     }
     let mov = output
@@ -730,7 +760,7 @@ pub fn build_fix(
     // (`-map_chapters` writes the chapters themselves).
     if delays.is_empty() {
         a.add(&["-map", "0", "-map", "-0:d?"]);
-        for i in &cover.drop {
+        for i in cover.drop.iter().chain(&drop_subs) {
             a.kv("-map", format!("-0:{i}"));
         }
     } else {
@@ -797,13 +827,16 @@ pub fn build_fix(
             a.kv(format!("-copypriorss:a:{i}"), "0");
         }
     }
-    let first = p.subtitles.len();
+    let first = p.subtitles.iter().filter(|s| !dropped(s.index)).count();
     for (j, e) in ext.iter().enumerate() {
         let i = first + j;
         a.kv(format!("-c:s:{i}"), if mp4 { "mov_text" } else { "srt" });
-        a.kv(format!("-disposition:s:{i}"), e.kind.disposition());
+        a.kv(format!("-disposition:s:{i}"), external_disposition(e));
         if let Some(l) = &e.language {
             a.kv(format!("-metadata:s:s:{i}"), format!("language={l}"));
+        }
+        if let Some(t) = &e.title {
+            a.kv(format!("-metadata:s:s:{i}"), format!("title={t}"));
         }
     }
     if mp4 {
@@ -1606,6 +1639,8 @@ mod tests {
             offset_ms: 0,
             auto: false,
             bytes: 0,
+            title: None,
+            default: false,
         }
     }
 
@@ -1762,6 +1797,84 @@ mod tests {
             .is_err()
         );
         assert!(build_fix(&p, &[], &[], &Plan::default(), Container::Mkv, out).is_err());
+    }
+
+    #[test]
+    fn fix_drops_removed_and_resynced_subtitles() {
+        use crate::subs::ExtKind;
+        let p = sample_4k();
+        assert!(p.subtitles.len() >= 2);
+        let (s0, s1) = (p.subtitles[0].index, p.subtitles[1].index);
+        let out = Path::new("/lib/F.part.mkv");
+        // Removing a track alone is a fix.
+        let a = strings(
+            build_fix_dropping(&p, &[], &[s0], &[], &Plan::default(), Container::Mkv, out).unwrap(),
+        );
+        assert!(has(
+            &a,
+            &["-map", "0", "-map", "-0:d?", "-map", &format!("-0:{s0}")]
+        ));
+        // A resynced copy replaces its track: added after the kept ones.
+        let synced = vec![ext("/t/emb.srt", Some("nor"), ExtKind::Full)];
+        let a = strings(
+            build_fix_dropping(
+                &p,
+                &synced,
+                &[s0, s1],
+                &[],
+                &Plan::default(),
+                Container::Mkv,
+                out,
+            )
+            .unwrap(),
+        );
+        assert!(has(&a, &["-map", &format!("-0:{s1}")]));
+        let i = p.subtitles.len() - 2;
+        assert!(has(&a, &[&format!("-c:s:{i}"), "srt"]));
+        assert!(has(&a, &[&format!("-metadata:s:s:{i}"), "language=nor"]));
+        assert!(has(&a, &[&format!("-disposition:s:{i}"), "0"]));
+        // A copy of a titled default+forced track keeps both.
+        let mut forced = ext("/t/emb.srt", Some("eng"), ExtKind::Forced);
+        forced.title = Some("Signs & Songs".into());
+        forced.default = true;
+        let a = strings(
+            build_fix_dropping(
+                &p,
+                &[forced],
+                &[s0, s1],
+                &[],
+                &Plan::default(),
+                Container::Mkv,
+                out,
+            )
+            .unwrap(),
+        );
+        assert!(has(&a, &[&format!("-disposition:s:{i}"), "default+forced"]));
+        assert!(has(
+            &a,
+            &[&format!("-metadata:s:s:{i}"), "title=Signs & Songs"]
+        ));
+        // With an audio delay the streams are mapped one by one; dropped ones are skipped.
+        let a2 = p.audio[0].index;
+        let a = strings(
+            build_fix_dropping(
+                &p,
+                &[],
+                &[s0],
+                &[(a2, 200)],
+                &Plan::default(),
+                Container::Mkv,
+                out,
+            )
+            .unwrap(),
+        );
+        assert!(!has(&a, &["-map", &format!("0:{s0}")]));
+        assert!(has(&a, &["-map", &format!("0:{s1}")]));
+        // An index that isn't a subtitle track is ignored.
+        assert!(
+            build_fix_dropping(&p, &[], &[9999], &[], &Plan::default(), Container::Mkv, out)
+                .is_err()
+        );
     }
 
     #[test]

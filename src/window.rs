@@ -348,13 +348,18 @@ impl State {
                 let part = worker::partial_path(&dest);
                 let delays = subs::audio_delays(&job.selection);
                 let plan = crate::cover::plan(&req.probe, &job.cover, c, true, temp);
-                return match command::build_fix(
-                    &req.probe,
-                    &job.externals,
-                    &delays,
-                    &plan,
-                    c,
-                    &part,
+                // Resynced tracks are extracted to the temp folder at run time.
+                // A track that can't be resynced is kept as it is.
+                let resynced =
+                    subs::fix_resyncable(&req.probe, &job.selection, req.alass.is_some());
+                let mut externals = job.externals.clone();
+                externals.extend(resynced.iter().filter_map(|&i| {
+                    subs::resync_source(&req.probe, i, temp.join(format!("embedded-{i}.srt")))
+                }));
+                let mut dropped = job.selection.fix_removed();
+                dropped.extend(&resynced);
+                return match command::build_fix_dropping(
+                    &req.probe, &externals, &dropped, &delays, &plan, c, &part,
                 ) {
                     Ok(a) => format!(
                         "{}\n# then the checked file {} {}{}",
@@ -1133,6 +1138,10 @@ impl App {
         };
         self.edit(id, |j| {
             j.mode = mode;
+            // Removing and resyncing embedded tracks is a fix-tracks thing.
+            if mode == JobMode::Encode {
+                j.selection.fix_subs.clear();
+            }
             j.subs_ok.clear();
         });
         if needs_analysis {
@@ -1526,6 +1535,7 @@ impl App {
             self.banner.set_button_label(Some("Details"));
             self.banner.set_revealed(true);
         }
+        crate::alass::set_available(caps.alass.is_some());
         self.state.borrow_mut().caps = Some(caps);
         if let Some((title, body)) = problem {
             let d = adw::AlertDialog::new(Some(title), Some(&body));
@@ -2678,6 +2688,7 @@ impl App {
                 if let Some(c) = self.state.borrow_mut().caps.as_mut() {
                     c.alass = Some(path);
                 }
+                crate::alass::set_available(true);
                 self.toast("alass installed; subtitles will be synced automatically.");
                 let ids: Vec<u64> = self.state.borrow().jobs.iter().map(|j| j.id).collect();
                 for id in ids {

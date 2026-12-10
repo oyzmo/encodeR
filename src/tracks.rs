@@ -699,9 +699,47 @@ pub struct PgsQuestion {
 pub struct Selection {
     pub audio: Vec<AudioChoice>,
     pub subs: Vec<SubChoice>,
+    /// Fix-tracks jobs: embedded subtitle tracks (stream index) that are
+    /// removed or resynced; every other track is kept as it is.
+    pub fix_subs: Vec<(usize, crate::subs::EmbeddedAction)>,
 }
 
 impl Selection {
+    /// What a fix-tracks job does with embedded subtitle track `index`.
+    pub fn fix_action(&self, index: usize) -> crate::subs::EmbeddedAction {
+        self.fix_subs
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map_or_else(Default::default, |(_, a)| *a)
+    }
+
+    pub fn set_fix_action(&mut self, index: usize, action: crate::subs::EmbeddedAction) {
+        self.fix_subs.retain(|(i, _)| *i != index);
+        if action != crate::subs::EmbeddedAction::Keep {
+            self.fix_subs.push((index, action));
+            self.fix_subs.sort_by_key(|(i, _)| *i);
+        }
+    }
+
+    /// Embedded subtitle tracks to remove, in stream order.
+    pub fn fix_removed(&self) -> Vec<usize> {
+        self.fix_subs
+            .iter()
+            .filter(|(_, a)| *a == crate::subs::EmbeddedAction::Remove)
+            .map(|(i, _)| *i)
+            .collect()
+    }
+
+    /// Embedded subtitle tracks marked to resync, in stream order. Only the
+    /// ones [`crate::subs::fix_resyncable`] allows are actually replaced.
+    pub fn fix_resynced(&self) -> Vec<usize> {
+        self.fix_subs
+            .iter()
+            .filter(|(_, a)| *a == crate::subs::EmbeddedAction::Resync)
+            .map(|(i, _)| *i)
+            .collect()
+    }
+
     pub fn selected_audio(&self) -> impl Iterator<Item = &AudioChoice> {
         self.audio.iter().filter(|c| c.selected)
     }

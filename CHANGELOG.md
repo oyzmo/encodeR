@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.16.3
+
+- A *Fix tracks* job whose only change is a **Resync** that couldn't happen (the sync failed, or there was nothing to sync against) now says so: "Nothing was changed", followed by why each track was kept. Before, it failed with a misleading "Nothing to fix" and the reason was lost.
+- The checks, the output row and the overwrite prompt now agree with the worker about whether a job remuxes. A Resync mark that can't happen (picture subtitles, or no alass) no longer counts as a change, so such a job no longer passes the checks only to fail when it starts.
+
+## 0.16.2
+
+- *Fix tracks* on an MP4 keeps every subtitle the source marks default switched on (a full track the user chose, not only forced ones), and so does the resynced copy of a default track.
+- A track marked **Resync** is replaced only once its synced copy is made. Without alass, for picture subtitles, for a track that's no longer in the file, or when the sync fails, the track stays as it is and the report says why. Before, the original could be removed with no copy or with an unsynced one, and the count of added tracks could underflow.
+- The resynced copy keeps the original's title and `default` flag, so a default+forced track still shows on its own. A resynced ASS track becomes plain SRT; the row and the report now say so.
+- The **Resync** button can always be switched off again, even when alass is missing.
+
+## 0.16.1
+
+- MP4 output no longer turns subtitles on by default. ffmpeg's MP4 muxer marks the first subtitle track enabled when none is default, and Plex and Apple TV then show it on their own. The finished file is patched in place (one flag per track): only a forced subtitle the source marks default stays on. Running *Fix tracks* on an MP4 made earlier clears it too.
+
+## 0.16.0
+
+- *Fix tracks only* now lists the subtitle tracks already in the file. Untick one to remove it, or press **Resync** to sync a text track to the video again with alass. The synced copy replaces the original and goes last. Both need *Replace the original file* or *Write a new file*.
+- A track that's being removed or resynced is never used as the sync reference.
+- The cover art row shows a thumbnail of the file's own cover, not just its name.
+
 ## 0.15.2
 
 - Hardware run: Keep HDR10+ works with `hevc_vaapi` on the RX 9070, and `hevc_vaapi` uses no B-frames by default there, so the pipelines' `-bf 0` costs nothing unless B-frames are set in Advanced. Tooltips corrected.

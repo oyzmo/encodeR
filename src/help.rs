@@ -75,6 +75,10 @@ pub const SUB_LANGUAGE: &str =
     "Language tag in the output and in the saved file name. Plex shows it in the subtitle menu.";
 pub const SUB_KIND: &str = "Full = all dialogue. SDH = also describes sounds, for the hearing impaired. Forced = only foreign-language parts, shown automatically.";
 pub const SUB_SYNC: &str = "Lines the subtitles up with the video using alass. It compares against an embedded text subtitle when the video has one, otherwise the speech in the main audio track. Fixes constant offsets, 25 vs 23.976 fps timing and cuts. The original file isn't changed.";
+pub const EMBEDDED_SUBS: &str = "The subtitle tracks already in the file. Untick a track to leave it out of the remuxed file. Resync lines a text track up with the video again using alass; the synced copy replaces the original track and goes last in the list. Nothing is re-encoded.";
+pub const RESYNC: &str = "Sync this track to the video with alass, against another embedded text subtitle or else the main audio. Fixes constant offsets, frame-rate drift and cuts. It can't help when the subtitles belong to a different cut or release of the film; then remove the track and add a matching one.";
+pub const RESYNC_IMAGE: &str =
+    "Picture subtitles (PGS, VobSub) can't be resynced: alass only reads text subtitles.";
 pub const SUB_SYNC_MISSING: &str = "Install alass to sync subtitles automatically: the Install alass button under Checks downloads the official build into ~/.local/share/encoder/bin. The ? next to it shows how to install it by hand.";
 pub const SUB_SYNC_MISSING_MANUAL: &str = "Install alass to sync subtitles automatically. The ? next to the alass check under Checks shows how.";
 /// The "?" next to the "alass isn't installed" check. Plain text, selectable.

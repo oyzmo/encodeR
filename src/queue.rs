@@ -215,6 +215,9 @@ impl Job {
             cover: p.is_some_and(|p| self.cover.changes_embedded(p)),
             new_cover: matches!(self.cover.action, crate::cover::CoverAction::Replace(_)),
             poster: p.is_some_and(|p| self.cover.wants_poster(p)),
+            subs: p.is_some_and(|p| {
+                crate::subs::fix_changes_embedded(p, &self.selection, crate::alass::available())
+            }),
         }
     }
 

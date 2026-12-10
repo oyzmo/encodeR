@@ -5,9 +5,10 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib;
 
+use crate::ffmpeg::probe::ProbeInfo;
 use crate::help;
 use crate::queue::Job;
-use crate::subs::{ExtKind, ExternalSub, JobMode, SubsTarget};
+use crate::subs::{EmbeddedAction, ExtKind, ExternalSub, JobMode, SubsTarget};
 use crate::tracks;
 use crate::ui::widgets::{combo_row, spin_row, switch_row};
 use crate::window::App;
@@ -101,6 +102,120 @@ fn edit_ext(app: &Rc<App>, id: u64, k: usize, f: impl FnOnce(&mut ExternalSub) +
             j.externals_changed();
         });
         a.reopen_pgs(id);
+        a.rebuild_editor();
+    });
+}
+
+/// Fix-tracks jobs: the subtitle tracks already in the file, each kept,
+/// removed or resynced.
+pub fn embedded_group(
+    app: &Rc<App>,
+    id: u64,
+    job: &Job,
+    probe: &ProbeInfo,
+    alass: bool,
+) -> adw::PreferencesGroup {
+    let g = adw::PreferencesGroup::new();
+    g.set_title("Subtitles in the File");
+    g.set_tooltip_text(Some(help::EMBEDDED_SUBS));
+    if probe.subtitles.is_empty() {
+        g.set_description(Some("Add subtitle files below"));
+        g.add(
+            &adw::ActionRow::builder()
+                .title("No subtitle tracks")
+                .build(),
+        );
+        return g;
+    }
+    g.set_description(Some(
+        "Untick to remove a track; resync lines it up with the video again",
+    ));
+    for sub in &probe.subtitles {
+        let index = sub.index;
+        let action = job.selection.fix_action(index);
+        let text = tracks::is_text_subtitle(&sub.codec);
+        let mut title = format!(
+            "{} · {}",
+            tracks::language_name(sub.language.as_deref()),
+            tracks::sub_kind_label(tracks::sub_kind(sub))
+        );
+        if let Some(t) = &sub.title {
+            title = format!("{title} — {t}");
+        }
+        let state = match action {
+            EmbeddedAction::Keep => "Kept as it is",
+            EmbeddedAction::Remove => "Removed from the file",
+            EmbeddedAction::Resync if !text => "Picture subtitles can't be resynced; kept as it is",
+            EmbeddedAction::Resync if !alass => "Resync needs alass; kept as it is",
+            EmbeddedAction::Resync if crate::subs::loses_styling(&sub.codec) => {
+                "Resynced to the video as plain SRT (styling is lost); the copy goes last"
+            }
+            EmbeddedAction::Resync => "Resynced to the video; the synced copy goes last",
+        };
+        let row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(&title))
+            .subtitle(format!(
+                "{} · track {index} · {state}",
+                tracks::codec_name(&sub.codec, "")
+            ))
+            .build();
+        let check = gtk::CheckButton::new();
+        check.set_active(action != EmbeddedAction::Remove);
+        check.set_valign(gtk::Align::Center);
+        check.set_tooltip_text(Some("Keep this track"));
+        {
+            let a = app.clone();
+            check.connect_toggled(move |c| {
+                let v = if c.is_active() {
+                    EmbeddedAction::Keep
+                } else {
+                    EmbeddedAction::Remove
+                };
+                edit_embedded(&a, id, index, v);
+            });
+        }
+        row.add_prefix(&check);
+        let resync = gtk::ToggleButton::builder()
+            .label("Resync")
+            .active(action == EmbeddedAction::Resync)
+            // Always usable while on, so a Resync that can't run can be undone.
+            .sensitive(
+                action == EmbeddedAction::Resync
+                    || (text && alass && action != EmbeddedAction::Remove),
+            )
+            .valign(gtk::Align::Center)
+            .build();
+        // Insensitive buttons show no tooltip: explain on the row instead.
+        let why = if !text {
+            help::RESYNC_IMAGE
+        } else if !alass {
+            help::SUB_SYNC_MISSING_MANUAL
+        } else {
+            help::RESYNC
+        };
+        resync.set_tooltip_text(Some(why));
+        row.set_tooltip_text(Some(why));
+        {
+            let a = app.clone();
+            resync.connect_toggled(move |b| {
+                let v = if b.is_active() {
+                    EmbeddedAction::Resync
+                } else {
+                    EmbeddedAction::Keep
+                };
+                edit_embedded(&a, id, index, v);
+            });
+        }
+        row.add_suffix(&resync);
+        g.add(&row);
+    }
+    g
+}
+
+fn edit_embedded(app: &Rc<App>, id: u64, index: usize, action: EmbeddedAction) {
+    let a = app.clone();
+    glib::idle_add_local_once(move || {
+        a.edit(id, |j| j.selection.set_fix_action(index, action));
         a.rebuild_editor();
     });
 }

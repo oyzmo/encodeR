@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ffmpeg::runner;
 
@@ -12,6 +13,19 @@ const URL: &str = "https://github.com/kaegi/alass/releases/download/v2.0.0/alass
 const SHA256: &str = "7bd0b9ae7e035d3ba940eacffb21243614df36231d47f21f0b4ce42001ab7fcd";
 /// Name prefix of a download in progress: `alass.part-<pid>`.
 const PART: &str = "alass.part-";
+
+/// Is alass installed, as the app last found it? Assumed yes until the
+/// startup check says otherwise, like the checks do while it runs.
+static AVAILABLE: AtomicBool = AtomicBool::new(true);
+
+pub fn available() -> bool {
+    AVAILABLE.load(Ordering::Relaxed)
+}
+
+/// Record what the capability check (or an install) found.
+pub fn set_available(yes: bool) {
+    AVAILABLE.store(yes, Ordering::Relaxed);
+}
 
 /// Where the one-click install puts it: `~/.local/share/encoder/bin/alass`.
 pub fn installed_path() -> PathBuf {

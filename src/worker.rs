@@ -327,6 +327,11 @@ pub fn encode(
         Ok(d) => d,
         Err(o) => return o,
     };
+    // MP4 encodes carry no embedded subtitles (`command::build` leaves them
+    // out) and added ones are never default; the MP4 muxer would enable one.
+    let mp4_note = (req.settings.container == crate::settings::Container::Mp4)
+        .then(|| mp4_subtitle_defaults(&part, &[]))
+        .flatten();
     if let Err(e) = std::fs::rename(&part, &req.output) {
         let _ = std::fs::remove_file(&part);
         return fail(
@@ -341,6 +346,7 @@ pub fn encode(
         ..Default::default()
     };
     out.report.push(size_report(req));
+    out.report.extend(mp4_note);
     if let Some(p) = &prepared {
         out.report.extend(p.report.iter().cloned());
     }
@@ -357,8 +363,13 @@ pub fn encode(
 /// External subtitles made ready for ffmpeg: clean UTF-8 SRT files in a
 /// private temp folder that is removed when this is dropped.
 struct PreparedSubs {
-    /// Selected externals only, `path` pointing at the prepared file.
+    /// Selected externals only, `path` pointing at the prepared file; then the
+    /// synced copies of the `resynced` embedded tracks.
     externals: Vec<ExternalSub>,
+    /// Fix-tracks jobs: embedded tracks (stream index) whose synced copy is in
+    /// `externals`, so the original is left out. A track whose sync didn't
+    /// happen is kept as it is instead.
+    resynced: Vec<usize>,
     report: Vec<String>,
     dir: PathBuf,
 }
@@ -548,6 +559,7 @@ fn prepare_externals(
         .map_err(|e| fail(format!("Couldn't create a temp folder: {e}"), Vec::new()))?;
     let mut out = PreparedSubs {
         externals: Vec::new(),
+        resynced: Vec::new(),
         report: Vec::new(),
         dir: dir.clone(),
     };
@@ -570,8 +582,64 @@ fn prepare_externals(
             .map_or(0, |c| c.offset_ms),
         _ => 0,
     };
-    for (k, e) in req.externals.iter().filter(|e| e.selected).enumerate() {
-        let name = e.file_name();
+    // The files to prepare: the selected SRTs, then (fix-tracks jobs) the
+    // embedded tracks to resync, extracted as SRT, each with its report name
+    // and (resynced tracks) its stream index.
+    let mut inputs: Vec<(ExternalSub, String, Option<usize>)> = req
+        .externals
+        .iter()
+        .filter(|e| e.selected)
+        .map(|e| (e.clone(), e.file_name(), None))
+        .collect();
+    if req.mode.fix_only() {
+        let resyncable = subs::fix_resyncable(&req.probe, &req.selection, req.alass.is_some());
+        for i in req.selection.fix_resynced() {
+            if !resyncable.contains(&i) {
+                let why = if req.alass.is_none() {
+                    "alass isn't installed"
+                } else if req.probe.subtitle_by_index(i).is_some() {
+                    "picture subtitles can't be resynced"
+                } else {
+                    "it's no longer in the file"
+                };
+                if req.probe.subtitle_by_index(i).is_some() {
+                    out.report.push(format!(
+                        "Subtitle track {i} kept as it is: not resynced ({why})"
+                    ));
+                }
+                continue;
+            }
+            let file = dir.join(format!("embedded-{i}.srt"));
+            let Some(e) = subs::resync_source(&req.probe, i, file.clone()) else {
+                continue;
+            };
+            let name = format!("track {i} in the file");
+            update(Update::Stage(format!("Reading subtitle {name}")));
+            let r = runner::run_ffmpeg(
+                &tools.ffmpeg,
+                &subs::reference_args(&req.probe.path, subs::SyncRef::Subtitle(i), &file),
+                cancel,
+                |_| {},
+            );
+            if r.cancelled {
+                return Err(cancelled());
+            }
+            if !r.success {
+                return Err(fail(
+                    format!(
+                        "Couldn't read subtitle {name}: {}",
+                        runner::error_summary(&r.stderr_tail.join("\n"))
+                    ),
+                    r.stderr_tail,
+                ));
+            }
+            inputs.push((e, name, Some(i)));
+        }
+    }
+    for (k, (e, name, embedded)) in inputs.iter().enumerate() {
+        let name = name.clone();
+        // A resynced track replaces its original only once it's synced.
+        let mut synced_ok = false;
         let bytes = std::fs::read(&e.path)
             .map_err(|err| fail(format!("Couldn't read {name}: {err}"), Vec::new()))?;
         let (text, decode_note) = subs::decode_text_noted(&bytes);
@@ -622,6 +690,7 @@ fn prepare_externals(
                                         subs::describe_sync(&cues, &after)
                                     ));
                                     cues = after;
+                                    synced_ok = true;
                                     if ref_shift != 0 {
                                         cues = subs::shift(&cues, ref_shift);
                                         notes.push(format!(
@@ -638,6 +707,24 @@ fn prepare_externals(
                     }
                 }
             }
+        }
+        if let Some(i) = embedded {
+            if !synced_ok {
+                let mut line = format!("Subtitle track {i} kept as it is: not resynced");
+                if !notes.is_empty() {
+                    line.push_str(&format!(" ({})", notes.join(", ")));
+                }
+                out.report.push(line);
+                continue;
+            }
+            if req
+                .probe
+                .subtitle_by_index(*i)
+                .is_some_and(|s| subs::loses_styling(&s.codec))
+            {
+                notes.push("its ASS styling became plain SRT".into());
+            }
+            out.resynced.push(*i);
         }
         if e.offset_ms != 0 {
             cues = subs::shift(&cues, e.offset_ms);
@@ -719,6 +806,7 @@ fn fix_tracks(
         cover: req.cover.changes_embedded(&req.probe),
         new_cover: matches!(req.cover.action, cover::CoverAction::Replace(_)),
         poster: req.cover.wants_poster(&req.probe),
+        subs: subs::fix_changes_embedded(&req.probe, &req.selection, req.alass.is_some()),
     };
     // Fail on a bad job before spending time on syncing.
     if let Err(e) = subs::fix_problem(video, target, &req.externals, work) {
@@ -728,6 +816,16 @@ fn fix_tracks(
         Ok(p) => p,
         Err(o) => return o,
     };
+    // A resync that didn't happen keeps its track as it is, so plan with the
+    // tracks actually resynced. If that leaves nothing to do, say why instead
+    // of running a remux with nothing in it.
+    let work = subs::FixWork {
+        subs: !req.selection.fix_removed().is_empty() || !prepared.resynced.is_empty(),
+        ..work
+    };
+    if let Some(e) = nothing_left(target, &prepared, work) {
+        return fail(e, Vec::new());
+    }
     let remux = target != SubsTarget::Sidecar && (!prepared.externals.is_empty() || work.remux());
     // Without a remux only the poster is made, and an MP4 plan extracts
     // nothing but the picture for it.
@@ -792,6 +890,27 @@ fn fix_tracks(
         }
     }
     out
+}
+
+/// The error for a fix-tracks job left with nothing to do once its subtitles
+/// are prepared: every resync failed and nothing else changes. The message
+/// carries the report lines that say why each track was kept.
+fn nothing_left(
+    target: SubsTarget,
+    prepared: &PreparedSubs,
+    work: subs::FixWork,
+) -> Option<String> {
+    let idle = prepared.externals.is_empty()
+        && !work.poster
+        && (target == SubsTarget::Sidecar || !work.remux());
+    idle.then(|| {
+        let mut msg = String::from("Nothing was changed.");
+        for line in &prepared.report {
+            msg.push('\n');
+            msg.push_str(line);
+        }
+        msg
+    })
 }
 
 fn save_sidecars(video: &Path, prepared: &PreparedSubs) -> Outcome {
@@ -883,9 +1002,15 @@ fn remux_fix(
         Err(e) => return fail(e, Vec::new()),
     };
     let part = partial_path(dest);
-    let args = match command::build_fix(
+    // Removed tracks, and resynced ones whose synced copy was made.
+    let mut dropped = req.selection.fix_removed();
+    dropped.extend(&prepared.resynced);
+    dropped.sort_unstable();
+    let resynced = prepared.resynced.len();
+    let args = match command::build_fix_dropping(
         &req.probe,
         &prepared.externals,
+        &dropped,
         delays,
         cover,
         container,
@@ -895,8 +1020,10 @@ fn remux_fix(
         Err(e) => return fail(e, Vec::new()),
     };
     update(Update::Stage(
-        if !prepared.externals.is_empty() {
+        if prepared.externals.len() > resynced {
             "Adding subtitles"
+        } else if !dropped.is_empty() {
+            "Updating subtitles"
         } else if !delays.is_empty() {
             "Shifting audio"
         } else {
@@ -925,9 +1052,20 @@ fn remux_fix(
             r.stderr_tail,
         );
     }
+    let mp4_note = (container == crate::settings::Container::Mp4)
+        .then(|| {
+            let keep = crate::mp4::fix_keep(&req.probe, &dropped, &prepared.externals);
+            mp4_subtitle_defaults(&part, &keep)
+        })
+        .flatten();
     update(Update::Stage("Checking the new file".into()));
-    let verdict = probe::run(&tools.ffprobe, &part)
-        .and_then(|out| embed_verdict(&req.probe, &out, prepared.externals.len(), delays));
+    let verdict = probe::run(&tools.ffprobe, &part).and_then(|out| {
+        let removed = dropped
+            .iter()
+            .filter(|i| req.probe.subtitle_by_index(**i).is_some())
+            .count();
+        embed_verdict(&req.probe, &out, removed, prepared.externals.len(), delays)
+    });
     if let Err(e) = verdict {
         let _ = std::fs::remove_file(&part);
         let left = if in_place {
@@ -953,11 +1091,26 @@ fn remux_fix(
         return fail(format!("Couldn't {what}: {e}"), Vec::new());
     }
     let mut done = Vec::new();
-    let n = prepared.externals.len();
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let n = prepared.externals.len().saturating_sub(resynced);
     if n > 0 {
+        done.push(format!("added {n} subtitle track{}", plural(n)));
+    }
+    if resynced > 0 {
         done.push(format!(
-            "added {n} subtitle track{}",
-            if n == 1 { "" } else { "s" }
+            "resynced {resynced} subtitle track{}",
+            plural(resynced)
+        ));
+    }
+    let removed = dropped
+        .iter()
+        .filter(|i| req.probe.subtitle_by_index(**i).is_some())
+        .count()
+        .saturating_sub(resynced);
+    if removed > 0 {
+        done.push(format!(
+            "removed {removed} subtitle track{}",
+            plural(removed)
         ));
     }
     for (i, ms) in delays {
@@ -979,28 +1132,45 @@ fn remux_fix(
         }
         _ => {}
     }
+    if done.is_empty() {
+        done.push("kept every track as it was".into());
+    }
     let mut line = done.join(", ");
     if let Some(c) = line.get(..1) {
         line = c.to_uppercase() + &line[1..];
     }
     let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let mut report = vec![format!("{line} · {name} (nothing re-encoded)")];
+    report.extend(mp4_note);
     Outcome {
         success: true,
-        report: vec![format!("{line} · {name} (nothing re-encoded)")],
+        report,
         ..Default::default()
     }
 }
 
-/// Does the remuxed file have everything the original had, plus `added` subtitles?
+/// Clear the subtitle default the MP4 muxer forces on (see `mp4`), keeping
+/// the subtitle tracks at `keep`. Only a failure is worth a report line: the
+/// file is fine otherwise, players just show those subtitles by default.
+fn mp4_subtitle_defaults(file: &Path, keep: &[usize]) -> Option<String> {
+    crate::mp4::clear_subtitle_defaults(file, keep).err().map(|e| {
+        format!("⚠ Couldn't clear the default flag on the subtitles ({e}); players may show them on their own")
+    })
+}
+
+/// Does the remuxed file have everything the original had, less `removed`
+/// and plus `added` subtitles?
 /// Audio `delays` (stream index, ms) may make it longer (positive) or, for a
 /// file whose length is set by the audio, shorter (negative), but only by
 /// that much and only in that direction.
 fn embed_verdict(
     src: &ProbeInfo,
     out: &ProbeInfo,
+    removed: usize,
     added: usize,
     delays: &[(usize, i64)],
 ) -> Result<(), String> {
+    let subs = src.subtitles.len().saturating_sub(removed) + added;
     if src.video.is_some() && out.video.is_none() {
         return Err("the video stream is missing".into());
     }
@@ -1011,11 +1181,10 @@ fn embed_verdict(
             src.audio.len()
         ));
     }
-    if out.subtitles.len() != src.subtitles.len() + added {
+    if out.subtitles.len() != subs {
         return Err(format!(
-            "{} subtitle tracks instead of {}",
-            out.subtitles.len(),
-            src.subtitles.len() + added
+            "{} subtitle tracks instead of {subs}",
+            out.subtitles.len()
         ));
     }
     let tolerance = (src.duration * 0.005).max(1.0);
@@ -1657,6 +1826,31 @@ mod tests {
     use crate::ffmpeg::probe::tests::sample_4k;
 
     #[test]
+    fn failed_resync_alone_reports_why_instead_of_remuxing() {
+        let prepared = PreparedSubs {
+            externals: Vec::new(),
+            resynced: Vec::new(),
+            report: vec!["Subtitle track 3 kept as it is: not resynced (alass failed)".into()],
+            // Never created; Drop's remove of it is a no-op.
+            dir: std::env::temp_dir().join("encoder-test-nothing-left-unused"),
+        };
+        let e = nothing_left(SubsTarget::Embed, &prepared, subs::FixWork::default()).unwrap();
+        assert!(e.starts_with("Nothing was changed.") && e.contains("alass failed"));
+        // Anything else still to do keeps the job going.
+        assert!(nothing_left(SubsTarget::Embed, &prepared, true.into()).is_none());
+        let poster = subs::FixWork {
+            poster: true,
+            ..Default::default()
+        };
+        assert!(nothing_left(SubsTarget::NewFile, &prepared, poster).is_none());
+        let removed = subs::FixWork {
+            subs: true,
+            ..Default::default()
+        };
+        assert!(nothing_left(SubsTarget::Embed, &prepared, removed).is_none());
+    }
+
+    #[test]
     fn injection_needs_matching_readable_frame_counts() {
         assert_eq!(check_frames("HDR10+", Some(48), Some(48), ""), Ok(()));
         let e = check_frames("HDR10+", Some(48), Some(50), "Turn it off.").unwrap_err();
@@ -1729,12 +1923,17 @@ mod tests {
     fn embed_verdict_needs_every_stream_plus_the_new_subtitles() {
         let src = sample_4k();
         let mut out = src.clone();
-        assert!(embed_verdict(&src, &out, 1, &[]).is_err());
+        assert!(embed_verdict(&src, &out, 0, 1, &[]).is_err());
         out.subtitles.push(Default::default());
-        assert_eq!(embed_verdict(&src, &out, 1, &[]), Ok(()));
+        assert_eq!(embed_verdict(&src, &out, 0, 1, &[]), Ok(()));
+        // One track removed and one resynced (dropped, its copy added).
+        let mut fewer = src.clone();
+        fewer.subtitles.pop();
+        assert_eq!(embed_verdict(&src, &fewer, 2, 1, &[]), Ok(()));
+        assert!(embed_verdict(&src, &fewer, 1, 1, &[]).is_err());
         out.audio.pop();
         assert!(
-            embed_verdict(&src, &out, 1, &[])
+            embed_verdict(&src, &out, 0, 1, &[])
                 .unwrap_err()
                 .contains("audio")
         );
@@ -1742,24 +1941,24 @@ mod tests {
         short.subtitles.push(Default::default());
         short.duration = src.duration * 0.5;
         assert!(
-            embed_verdict(&src, &short, 1, &[])
+            embed_verdict(&src, &short, 0, 1, &[])
                 .unwrap_err()
                 .contains("long")
         );
         short.duration = src.duration - 0.5;
-        assert_eq!(embed_verdict(&src, &short, 1, &[]), Ok(()));
+        assert_eq!(embed_verdict(&src, &short, 0, 1, &[]), Ok(()));
         // A positive audio delay may make the file that much longer.
         let mut long = short.clone();
         long.duration = src.duration * 1.005 + 1.0 + 20.0;
-        assert!(embed_verdict(&src, &long, 1, &[]).is_err());
-        assert_eq!(embed_verdict(&src, &long, 1, &[(1, 21_500)]), Ok(()));
+        assert!(embed_verdict(&src, &long, 0, 1, &[]).is_err());
+        assert_eq!(embed_verdict(&src, &long, 0, 1, &[(1, 21_500)]), Ok(()));
         // ...but it doesn't excuse a file that came out short.
         let mut cut = short.clone();
         cut.duration = src.duration * 0.995 - 1.0 - 20.0;
-        assert!(embed_verdict(&src, &cut, 1, &[(1, 21_500)]).is_err());
+        assert!(embed_verdict(&src, &cut, 0, 1, &[(1, 21_500)]).is_err());
         // A negative delay may make an audio-only file that much shorter.
-        assert_eq!(embed_verdict(&src, &cut, 1, &[(1, -21_500)]), Ok(()));
-        assert!(embed_verdict(&src, &long, 1, &[(1, -21_500)]).is_err());
+        assert_eq!(embed_verdict(&src, &cut, 0, 1, &[(1, -21_500)]), Ok(()));
+        assert!(embed_verdict(&src, &long, 0, 1, &[(1, -21_500)]).is_err());
     }
 
     #[test]
@@ -1781,6 +1980,7 @@ mod tests {
         // The second prepared file is missing: nothing may be replaced.
         let prepared = PreparedSubs {
             externals: vec![ext("0.srt", "nor"), ext("1.srt", "eng")],
+            resynced: Vec::new(),
             report: Vec::new(),
             dir: tmp.clone(),
         };
@@ -1798,6 +1998,7 @@ mod tests {
         std::fs::write(tmp.join("1.srt"), "new en").unwrap();
         let prepared = PreparedSubs {
             externals: vec![ext("0.srt", "nor"), ext("1.srt", "eng")],
+            resynced: Vec::new(),
             report: Vec::new(),
             dir: tmp.clone(),
         };

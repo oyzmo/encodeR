@@ -926,6 +926,7 @@ pub fn external_issues(
                 _ if e == crate::ffmpeg::command::MOV_COVER => "movcover",
                 SubsTarget::Sidecar if work.delays => "sidecardelay",
                 SubsTarget::Sidecar if work.cover => "sidecarcover",
+                SubsTarget::Sidecar if work.subs => "sidecarsubs",
                 SubsTarget::Sidecar => "sidecarclash",
                 _ => "embedcontainer",
             };
@@ -1672,6 +1673,14 @@ mod tests {
         assert!(fix(SubsTarget::Embed, cover).is_empty());
         assert!(fix(SubsTarget::Sidecar, poster).is_empty());
         assert!(fix(SubsTarget::Embed, poster).is_empty());
+        // Removing or resyncing embedded subtitles needs a remux too.
+        let subs_work = crate::subs::FixWork {
+            subs: true,
+            ..Default::default()
+        };
+        assert_eq!(fix(SubsTarget::Sidecar, subs_work)[0].id, "sidecarsubs");
+        assert!(fix(SubsTarget::Embed, subs_work).is_empty());
+        assert!(fix(SubsTarget::NewFile, subs_work).is_empty());
         // A new cover can't go into a .mov in place.
         let new_cover = crate::subs::FixWork {
             cover: true,

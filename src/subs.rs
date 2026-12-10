@@ -13,6 +13,72 @@ use crate::tracks::{self, Selection, SubKind};
 
 // ---- Job data ----
 
+/// What a fix-tracks job does with a subtitle track already in the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmbeddedAction {
+    #[default]
+    Keep,
+    /// Left out of the remuxed file.
+    Remove,
+    /// Extracted, synced to the video with alass, and put back in its place
+    /// (as a new track at the end).
+    Resync,
+}
+
+/// A resynced copy of embedded text subtitle `index`, once it's extracted to
+/// `path`: language, kind, title and default flag come from the track, and
+/// it's always synced.
+pub fn resync_source(p: &ProbeInfo, index: usize, path: PathBuf) -> Option<ExternalSub> {
+    let s = p.subtitle_by_index(index)?;
+    if !tracks::is_text_subtitle(&s.codec) {
+        return None;
+    }
+    Some(ExternalSub {
+        path,
+        language: s.language.clone().filter(|l| l != "und"),
+        kind: match tracks::sub_kind(s) {
+            SubKind::Forced => ExtKind::Forced,
+            SubKind::Sdh => ExtKind::Sdh,
+            SubKind::Full | SubKind::Commentary => ExtKind::Full,
+        },
+        selected: true,
+        sync: true,
+        offset_ms: 0,
+        auto: false,
+        bytes: 0,
+        title: s.title.clone(),
+        default: s.disposition.default,
+    })
+}
+
+/// Embedded subtitle tracks a fix-tracks job can resync: marked Resync, still
+/// in the file, text-based, and alass is installed. Any other Resync track
+/// is kept as it is (it's never dropped without its synced copy).
+pub fn fix_resyncable(p: &ProbeInfo, sel: &Selection, alass: bool) -> Vec<usize> {
+    if !alass {
+        return Vec::new();
+    }
+    sel.fix_resynced()
+        .into_iter()
+        .filter(|i| {
+            p.subtitle_by_index(*i)
+                .is_some_and(|s| tracks::is_text_subtitle(&s.codec))
+        })
+        .collect()
+}
+
+/// Does a fix-tracks job change the embedded subtitle tracks? Only removals
+/// and the resyncs that can actually happen count: a Resync track that can't
+/// be synced is kept as it is. The worker and the UI both decide with this.
+pub fn fix_changes_embedded(p: &ProbeInfo, sel: &Selection, alass: bool) -> bool {
+    !sel.fix_removed().is_empty() || !fix_resyncable(p, sel, alass).is_empty()
+}
+
+/// Styled subtitles (ASS/SSA) lose their styling when resynced: the copy is SRT.
+pub fn loses_styling(codec: &str) -> bool {
+    matches!(codec, "ass" | "ssa")
+}
+
 /// Kind of an external subtitle file, set from its name and editable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExtKind {
@@ -76,6 +142,11 @@ pub struct ExternalSub {
     pub auto: bool,
     /// File size, read once when the file is added.
     pub bytes: u64,
+    /// Track title to write; set for a resynced embedded track (its own title).
+    pub title: Option<String>,
+    /// Marked default in the output; set for a resynced embedded track the
+    /// source marks default, so it keeps showing on its own.
+    pub default: bool,
 }
 
 impl ExternalSub {
@@ -94,6 +165,8 @@ impl ExternalSub {
             offset_ms: 0,
             auto: false,
             bytes,
+            title: None,
+            default: false,
         }
     }
 
@@ -188,6 +261,8 @@ pub struct FixWork {
     pub new_cover: bool,
     /// A poster is saved next to the video.
     pub poster: bool,
+    /// Embedded subtitle tracks are removed or resynced.
+    pub subs: bool,
 }
 
 impl From<bool> for FixWork {
@@ -203,7 +278,7 @@ impl From<bool> for FixWork {
 impl FixWork {
     /// Something to remux besides subtitles.
     pub fn remux(self) -> bool {
-        self.delays || self.cover
+        self.delays || self.cover || self.subs
     }
 }
 
@@ -220,6 +295,9 @@ pub fn fix_problem(
         ),
         SubsTarget::Sidecar if work.cover => Err(
             "Changing the embedded cover art needs the file to be remuxed: pick “Replace the original file” or “Write a new file”.".into(),
+        ),
+        SubsTarget::Sidecar if work.subs => Err(
+            "Removing or resyncing subtitles in the file needs it to be remuxed: pick “Replace the original file” or “Write a new file”.".into(),
         ),
         SubsTarget::Sidecar if !subs && !work.poster => Err(NOTHING_TO_FIX.into()),
         SubsTarget::Sidecar if !subs => Ok(()),
@@ -979,6 +1057,9 @@ pub fn sync_reference(p: &ProbeInfo, sel: &Selection) -> Option<SyncRef> {
         .subtitles
         .iter()
         .filter(|s| tracks::is_text_subtitle(&s.codec))
+        // A track being removed or resynced is no reference: it's the one
+        // that's wrong.
+        .filter(|s| sel.fix_action(s.index) == EmbeddedAction::Keep)
         .collect();
     let best = text_subs
         .iter()
@@ -1390,6 +1471,7 @@ mod tests {
                     selected: true,
                 })
                 .collect(),
+            ..Default::default()
         };
         let v = Path::new("/l/F.mkv");
         let ext = vec![ExternalSub::from_path(v, "/l/F.no.srt".into(), true)];
@@ -1428,10 +1510,63 @@ mod tests {
         assert_eq!(sync_reference(&p, &sel), Some(SyncRef::Audio(2)));
         p.subtitles.push(sub(5, "ass", "jpn", false));
         assert_eq!(sync_reference(&p, &sel), Some(SyncRef::Subtitle(5)));
+        // Resyncing that track: it can't be its own reference.
+        sel.set_fix_action(5, EmbeddedAction::Resync);
+        assert_eq!(sync_reference(&p, &sel), Some(SyncRef::Audio(2)));
+        assert_eq!(sel.fix_resynced(), vec![5]);
+        sel.set_fix_action(3, EmbeddedAction::Remove);
+        assert_eq!(sel.fix_removed(), vec![3]);
+        sel.set_fix_action(5, EmbeddedAction::Keep);
+        assert_eq!(sel.fix_removed(), vec![3]);
+        assert!(sel.fix_resynced().is_empty());
+        let r = resync_source(&p, 4, "/t/4.srt".into()).unwrap();
+        assert_eq!(
+            (r.language.as_deref(), r.kind, r.sync),
+            (Some("eng"), ExtKind::Forced, true)
+        );
+        assert!(resync_source(&p, 3, "/t/3.srt".into()).is_none());
         assert_eq!(
             sync_reference(&ProbeInfo::default(), &Selection::default()),
             None
         );
+    }
+
+    #[test]
+    fn only_resyncable_tracks_are_replaced() {
+        let mut forced = sub(4, "subrip", "eng", true);
+        forced.title = Some("Signs".into());
+        forced.disposition.default = true;
+        let p = ProbeInfo {
+            subtitles: vec![
+                sub(3, "hdmv_pgs_subtitle", "eng", false),
+                forced,
+                sub(5, "ass", "jpn", false),
+            ],
+            ..Default::default()
+        };
+        let mut sel = Selection::default();
+        for i in [3, 4, 5, 9] {
+            sel.set_fix_action(i, EmbeddedAction::Resync);
+        }
+        sel.set_fix_action(6, EmbeddedAction::Remove);
+        // Picture (3) and missing (9) tracks can't be resynced; they stay.
+        assert_eq!(fix_resyncable(&p, &sel, true), vec![4, 5]);
+        // Without alass nothing is replaced.
+        assert!(fix_resyncable(&p, &sel, false).is_empty());
+        assert_eq!(sel.fix_removed(), vec![6]);
+        assert!(fix_changes_embedded(&p, &sel, false));
+        // Only unsyncable Resync marks: the embedded tracks don't change.
+        sel.set_fix_action(6, EmbeddedAction::Keep);
+        assert!(fix_changes_embedded(&p, &sel, true));
+        assert!(!fix_changes_embedded(&p, &sel, false));
+        for i in [4, 5] {
+            sel.set_fix_action(i, EmbeddedAction::Keep);
+        }
+        assert!(!fix_changes_embedded(&p, &sel, true));
+        // The copy keeps the title and the default flag.
+        let r = resync_source(&p, 4, "/t/4.srt".into()).unwrap();
+        assert_eq!((r.title.as_deref(), r.default), (Some("Signs"), true));
+        assert!(loses_styling("ass") && !loses_styling("subrip"));
     }
 
     #[test]

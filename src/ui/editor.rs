@@ -386,6 +386,9 @@ impl Editor {
         let alass = caps.as_ref().is_none_or(|c| c.alass.is_some());
         if let crate::subs::JobMode::Fix(target) = job.mode {
             settings_box.append(&audio_timing_group(app, id, &job, &probe, target));
+            settings_box.append(&crate::ui::subs::embedded_group(
+                app, id, &job, &probe, alass,
+            ));
             settings_box.append(&crate::ui::subs::externals_group(app, id, &job, alass));
             settings_box.append(&crate::ui::cover::cover_group(app, id, &job, &probe));
             let (cmd_group, buffer) = command_group(app);

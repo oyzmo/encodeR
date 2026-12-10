@@ -10,6 +10,7 @@ mod hdr;
 mod help;
 mod match_source;
 mod mediainfo;
+mod mp4;
 mod mpv;
 mod presets;
 mod queue;

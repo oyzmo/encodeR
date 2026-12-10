@@ -72,6 +72,57 @@ fn load_thumb(pic: &gtk::Picture, path: &std::path::Path) {
     });
 }
 
+/// Show the source's first cover picture: copied out once to the cache
+/// (keyed by the video's path, size and date), then shown like a new one.
+fn load_embedded_thumb(pic: &gtk::Picture, ffmpeg: &str, probe: &ProbeInfo) {
+    use std::hash::{Hash, Hasher};
+    let Some(cover) = probe.covers.first() else {
+        return;
+    };
+    let meta = std::fs::metadata(&probe.path).ok();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    probe.path.hash(&mut h);
+    cover.index.hash(&mut h);
+    meta.as_ref().map(|m| m.len()).hash(&mut h);
+    meta.and_then(|m| m.modified().ok()).hash(&mut h);
+    let name = cover.file_name();
+    let ext = std::path::Path::new(&name)
+        .extension()
+        .map_or("jpg".into(), |e| e.to_string_lossy().into_owned());
+    let file = crate::settings::cache_dir()
+        .join("covers")
+        .join(format!("{:016x}.{ext}", h.finish()));
+    if file.exists() {
+        load_thumb(pic, &file);
+        return;
+    }
+    let args = crate::ffmpeg::command::build_cover_extract(probe, cover.index, &file);
+    let ffmpeg = ffmpeg.to_string();
+    let pic = pic.downgrade();
+    glib::spawn_future_local(async move {
+        let target = file.clone();
+        let ok = gtk::gio::spawn_blocking(move || {
+            let _ = std::fs::create_dir_all(target.parent()?);
+            let part = target.with_extension(format!("part.{ext}"));
+            let mut a = args;
+            *a.last_mut()? = part.clone().into();
+            let ok = std::process::Command::new(&ffmpeg)
+                .args(&a)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|o| o.status.success());
+            (ok && std::fs::rename(&part, &target).is_ok()).then_some(())
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+        if ok && let Some(pic) = pic.upgrade() {
+            load_thumb(&pic, &file);
+        }
+    });
+}
+
 /// Change the cover choice after the current signal handler returns (the
 /// editor is rebuilt, which destroys the widget that fired).
 fn later(app: &Rc<App>, id: u64, f: impl FnOnce(&mut crate::cover::CoverChoice) + 'static) {
@@ -92,16 +143,26 @@ pub fn cover_group(app: &Rc<App>, id: u64, job: &Job, probe: &ProbeInfo) -> adw:
         .subtitle(glib::markup_escape_text(&c.summary(probe)))
         .tooltip_text(help::COVER)
         .build();
-    if let CoverAction::Replace(path) = &c.action {
+    let thumb = || {
         let pic = gtk::Picture::new();
-        load_thumb(&pic, path);
         pic.set_content_fit(gtk::ContentFit::Cover);
         pic.set_size_request(32, 48);
         pic.set_can_shrink(true);
         pic.set_valign(gtk::Align::Center);
         pic.add_css_class("card");
         row.add_prefix(&pic);
-        row.set_tooltip_text(Some(&path.display().to_string()));
+        pic
+    };
+    match &c.action {
+        CoverAction::Replace(path) => {
+            load_thumb(&thumb(), path);
+            row.set_tooltip_text(Some(&path.display().to_string()));
+        }
+        CoverAction::Keep if !probe.covers.is_empty() => {
+            let ffmpeg = app.state.borrow().tools.ffmpeg.clone();
+            load_embedded_thumb(&thumb(), &ffmpeg, probe);
+        }
+        _ => {}
     }
     let choose = gtk::Button::builder()
         .label("Choose…")
