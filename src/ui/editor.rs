@@ -323,6 +323,17 @@ impl Editor {
                     row.add_suffix(&btn);
                     status.add(&row);
                 }
+                let again = adw::ActionRow::builder()
+                    .title("Encode again")
+                    .subtitle("Or change any setting below and press Start")
+                    .build();
+                let btn = gtk::Button::with_label("Encode Again");
+                btn.set_valign(gtk::Align::Center);
+                btn.set_tooltip_text(Some(crate::help::ENCODE_AGAIN));
+                let a = app.clone();
+                btn.connect_clicked(move |_| a.retry(id));
+                again.add_suffix(&btn);
+                status.add(&again);
                 if let Some(d) = job
                     .decode_used
                     .filter(|_| job.settings.codec != VideoCodec::Copy)

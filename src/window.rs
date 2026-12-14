@@ -1317,6 +1317,7 @@ impl App {
     }
 
     pub fn edit(self: &Rc<Self>, id: u64, f: impl FnOnce(&mut Job)) {
+        let mut requeued = false;
         {
             let mut st = self.state.borrow_mut();
             let dovi_tool = st.caps.as_ref().is_some_and(|c| c.dovi_tool);
@@ -1328,6 +1329,16 @@ impl App {
             }
             f(j);
             j.drop_blocked_metadata(dovi_tool, hdr10plus_tool);
+            // Changing a finished job means encoding it again: back to Waiting.
+            if matches!(
+                j.state,
+                JobState::Done | JobState::Failed | JobState::Cancelled
+            ) {
+                j.apply(Event::Retry);
+                j.error = None;
+                j.report.clear();
+                requeued = true;
+            }
             // Settings edits invalidate the quality score, including one being measured.
             j.vmaf = VmafState::None;
             if st.vmaf_cancel.as_ref().is_some_and(|(v, _)| *v == id)
@@ -1346,6 +1357,13 @@ impl App {
             }
         }
         self.changed(id);
+        if requeued {
+            self.update_start();
+            // Swap the Done/Failed status for the waiting one, after the
+            // signal handler that made this edit has returned.
+            let a = self.clone();
+            glib::idle_add_local_once(move || a.rebuild_editor());
+        }
     }
 
     // ---- Message handling ----
@@ -2547,6 +2565,7 @@ impl App {
         if let Some(j) = self.state.borrow_mut().job_mut(id) {
             j.apply(Event::Retry);
             j.error = None;
+            j.report.clear();
         }
         self.update_row(id);
         self.update_start();
