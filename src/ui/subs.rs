@@ -28,7 +28,7 @@ pub fn mode_group(app: &Rc<App>, id: u64, job: &Job) -> adw::PreferencesGroup {
         usize::from(job.mode.fix_only()),
     );
     row.set_subtitle(if job.mode.fix_only() {
-        "Subtitles and audio timing; nothing is re-encoded"
+        "Subtitles, audio tracks and timing; nothing is re-encoded"
     } else {
         "Writes a new file"
     });

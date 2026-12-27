@@ -41,6 +41,8 @@ pub struct VideoStream {
     pub color_space: Option<String>,
     pub color_range: Option<String>,
     pub frame_count: Option<u64>,
+    /// The stream's own length in seconds, when the file states it.
+    pub duration: Option<f64>,
     /// ffprobe `field_order` (`progressive`, `tt`, `bb`, `tb`, `bt`); flags only, not proof.
     pub field_order: Option<String>,
     /// Per-stream statistics tags (BPS, NUMBER_OF_BYTES…) that go stale on re-encode.
@@ -60,6 +62,8 @@ pub struct AudioStream {
     pub language: Option<String>,
     pub title: Option<String>,
     pub disposition: Disposition,
+    /// The stream's own length in seconds, when the file states it.
+    pub duration: Option<f64>,
     pub stat_tags: Vec<String>,
 }
 
@@ -440,6 +444,13 @@ pub fn parse(json: &str) -> Result<ProbeInfo, String> {
                 .filter(|_| stats_ok)
                 .and_then(|b| b.parse().ok())
         });
+        let duration = num(st, "duration")
+            .or_else(|| {
+                tag(st, "DURATION")
+                    .filter(|_| stats_ok)
+                    .and_then(|d| parse_duration_tag(&d))
+            })
+            .filter(|d: &f64| *d > 0.0);
         let attached = st
             .get("disposition")
             .and_then(|d| d.get("attached_pic"))
@@ -464,13 +475,7 @@ pub fn parse(json: &str) -> Result<ProbeInfo, String> {
                     continue;
                 }
                 if info.duration <= 0.0 {
-                    info.duration = num(st, "duration")
-                        .or_else(|| {
-                            tag(st, "DURATION")
-                                .filter(|_| stats_ok)
-                                .and_then(|d| parse_duration_tag(&d))
-                        })
-                        .unwrap_or(0.0);
+                    info.duration = duration.unwrap_or(0.0);
                 }
                 let pix_fmt = s(st, "pix_fmt").unwrap_or_default();
                 let fps_rational = ["avg_frame_rate", "r_frame_rate"]
@@ -490,6 +495,7 @@ pub fn parse(json: &str) -> Result<ProbeInfo, String> {
                     fps_rational,
                     bit_rate,
                     size_bytes,
+                    duration,
                     color_primaries: s(st, "color_primaries").filter(|c| c != "unknown"),
                     color_transfer: s(st, "color_transfer").filter(|c| c != "unknown"),
                     color_space: s(st, "color_space").filter(|c| c != "unknown"),
@@ -515,6 +521,7 @@ pub fn parse(json: &str) -> Result<ProbeInfo, String> {
                 language: tag(st, "language").filter(|l| !l.eq_ignore_ascii_case("und")),
                 title: tag(st, "title"),
                 disposition: disposition(st),
+                duration,
                 stat_tags: stat_tags(st),
                 codec,
             }),

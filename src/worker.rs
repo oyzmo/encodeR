@@ -187,6 +187,8 @@ pub struct Outcome {
     pub stderr_tail: Vec<String>,
     pub decode: Option<DecodeMode>,
     pub report: Vec<String>,
+    /// The new contents of the input file, when the job replaced it.
+    pub replaced: Option<Box<ProbeInfo>>,
 }
 
 fn fail(msg: impl Into<String>, tail: Vec<String>) -> Outcome {
@@ -568,16 +570,14 @@ fn prepare_externals(
     // Subtitles synced to an audio track follow that track's lip-sync offset.
     // Fix-tracks jobs shift every track with a delay, except next to the
     // video, where the audio isn't touched.
+    // The offset says where the track belongs against the picture, so it
+    // counts for a reference track that isn't in the output, too.
     let ref_shift = match (req.mode, subs::sync_reference(&req.probe, &req.selection)) {
         (JobMode::Fix(SubsTarget::Sidecar), _) => 0,
-        (JobMode::Fix(_), Some(subs::SyncRef::Audio(i))) => subs::audio_delays(&req.selection)
-            .into_iter()
-            .find(|(k, _)| *k == i)
-            .map_or(0, |(_, ms)| ms),
-        (JobMode::Fix(_), _) => 0,
         (_, Some(subs::SyncRef::Audio(i))) => req
             .selection
-            .selected_audio()
+            .audio
+            .iter()
             .find(|c| c.index == i)
             .map_or(0, |c| c.offset_ms),
         _ => 0,
@@ -803,6 +803,7 @@ fn fix_tracks(
     let video = &req.probe.path;
     let work = subs::FixWork {
         delays: !subs::audio_delays(&req.selection).is_empty(),
+        audio: !req.selection.fix_audio_removed.is_empty(),
         cover: req.cover.changes_embedded(&req.probe),
         new_cover: matches!(req.cover.action, cover::CoverAction::Replace(_)),
         poster: req.cover.wants_poster(&req.probe),
@@ -1002,10 +1003,16 @@ fn remux_fix(
         Err(e) => return fail(e, Vec::new()),
     };
     let part = partial_path(dest);
-    // Removed tracks, and resynced ones whose synced copy was made.
+    // Removed subtitles, resynced ones whose synced copy was made, and removed audio.
     let mut dropped = req.selection.fix_removed();
     dropped.extend(&prepared.resynced);
+    let subs_dropped = !dropped.is_empty();
+    dropped.extend(&req.selection.fix_audio_removed);
     dropped.sort_unstable();
+    let removed_audio: Vec<_> = dropped
+        .iter()
+        .filter_map(|i| req.probe.audio_by_index(*i))
+        .collect();
     let resynced = prepared.resynced.len();
     let args = match command::build_fix_dropping(
         &req.probe,
@@ -1022,8 +1029,10 @@ fn remux_fix(
     update(Update::Stage(
         if prepared.externals.len() > resynced {
             "Adding subtitles"
-        } else if !dropped.is_empty() {
+        } else if subs_dropped {
             "Updating subtitles"
+        } else if !removed_audio.is_empty() {
+            "Removing audio tracks"
         } else if !delays.is_empty() {
             "Shifting audio"
         } else {
@@ -1064,20 +1073,52 @@ fn remux_fix(
             .iter()
             .filter(|i| req.probe.subtitle_by_index(**i).is_some())
             .count();
-        embed_verdict(&req.probe, &out, removed, prepared.externals.len(), delays)
+        embed_verdict(
+            &req.probe,
+            &out,
+            &req.selection.fix_audio_removed,
+            removed,
+            prepared.externals.len(),
+            delays,
+            || {
+                let src = &req.probe;
+                let kept: Vec<usize> = src
+                    .audio
+                    .iter()
+                    .map(|a| a.index)
+                    .filter(|i| !req.selection.fix_audio_removed.contains(i))
+                    .chain(src.video.as_ref().map(|v| v.index))
+                    .collect();
+                crate::damage::measured_length(
+                    &tools.ffprobe,
+                    video,
+                    &kept,
+                    src.duration,
+                    length_tolerance(src),
+                    cancel,
+                )
+            },
+        )?;
+        Ok(out)
     });
-    if let Err(e) = verdict {
-        let _ = std::fs::remove_file(&part);
-        let left = if in_place {
-            "the original was left alone"
-        } else {
-            "nothing was written"
-        };
-        return fail(
-            format!("The new file didn't check out, so {left}: {e}"),
-            Vec::new(),
-        );
-    }
+    let new_probe = match verdict {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            if cancel.is_cancelled() {
+                return cancelled();
+            }
+            let left = if in_place {
+                "the original was left alone"
+            } else {
+                "nothing was written"
+            };
+            return fail(
+                format!("The new file didn't check out, so {left}: {e}"),
+                Vec::new(),
+            );
+        }
+    };
     if let Ok(m) = std::fs::metadata(video) {
         let _ = std::fs::set_permissions(&part, m.permissions());
     }
@@ -1113,6 +1154,10 @@ fn remux_fix(
             plural(removed)
         ));
     }
+    if !removed_audio.is_empty() {
+        let n = removed_audio.len();
+        done.push(format!("removed {n} audio track{}", plural(n)));
+    }
     for (i, ms) in delays {
         if let Some(a) = req.probe.audio_by_index(*i) {
             done.push(format!(
@@ -1145,6 +1190,13 @@ fn remux_fix(
     Outcome {
         success: true,
         report,
+        // Checked under its temporary name; it's the input now.
+        replaced: in_place.then(|| {
+            Box::new(ProbeInfo {
+                path: video.clone(),
+                ..new_probe
+            })
+        }),
         ..Default::default()
     }
 }
@@ -1158,27 +1210,42 @@ fn mp4_subtitle_defaults(file: &Path, keep: &[usize]) -> Option<String> {
     })
 }
 
-/// Does the remuxed file have everything the original had, less `removed`
-/// and plus `added` subtitles?
+/// How much a remux's length may differ from the source's, in seconds.
+fn length_tolerance(src: &ProbeInfo) -> f64 {
+    (src.duration * 0.005).max(1.0)
+}
+
+/// Does the remuxed file have everything the original had, less
+/// the `removed_audio` tracks (stream indices), less `removed` and plus
+/// `added` subtitles?
 /// Audio `delays` (stream index, ms) may make it longer (positive) or, for a
 /// file whose length is set by the audio, shorter (negative), but only by
 /// that much and only in that direction.
+/// `measure` finds the length of the longest stream kept from the source; it
+/// is slow, and only called when the source doesn't state what's needed.
 fn embed_verdict(
     src: &ProbeInfo,
     out: &ProbeInfo,
+    removed_audio: &[usize],
     removed: usize,
     added: usize,
     delays: &[(usize, i64)],
+    measure: impl FnOnce() -> Option<f64>,
 ) -> Result<(), String> {
     let subs = src.subtitles.len().saturating_sub(removed) + added;
     if src.video.is_some() && out.video.is_none() {
         return Err("the video stream is missing".into());
     }
-    if out.audio.len() != src.audio.len() {
+    let kept: Vec<_> = src
+        .audio
+        .iter()
+        .filter(|a| !removed_audio.contains(&a.index))
+        .collect();
+    let audio = kept.len();
+    if out.audio.len() != audio {
         return Err(format!(
-            "{} audio tracks instead of {}",
-            out.audio.len(),
-            src.audio.len()
+            "{} audio tracks instead of {audio}",
+            out.audio.len()
         ));
     }
     if out.subtitles.len() != subs {
@@ -1187,11 +1254,39 @@ fn embed_verdict(
             out.subtitles.len()
         ));
     }
-    let tolerance = (src.duration * 0.005).max(1.0);
+    let tolerance = length_tolerance(src);
     let later = delays.iter().map(|(_, ms)| *ms).max().unwrap_or(0).max(0) as f64 / 1000.0;
     let earlier = -(delays.iter().map(|(_, ms)| *ms).min().unwrap_or(0).min(0)) as f64 / 1000.0;
-    let diff = out.duration - src.duration;
-    if src.duration > 0.0 && (diff > tolerance + later || -diff > tolerance + earlier) {
+    // A removed audio track may have run past the rest and set the file's
+    // length; then the longest stream that stays is the least allowed.
+    let set_the_length = src
+        .audio
+        .iter()
+        .filter(|a| removed_audio.contains(&a.index))
+        .any(|a| a.duration.is_none_or(|d| d >= src.duration - tolerance));
+    let too_short = |least: f64| least - out.duration > tolerance + earlier;
+    let shortest = if set_the_length && too_short(src.duration) {
+        let video = src.video.as_ref().map(|v| {
+            v.frame_count
+                .filter(|_| v.fps > 0.0)
+                .map(|n| n as f64 / v.fps)
+                .or(v.duration)
+        });
+        // One stream of unknown length could be the longest, and the new file
+        // can't vouch for itself: measure the source, or expect all of it.
+        kept.iter()
+            .map(|a| a.duration)
+            .chain(video)
+            .try_fold(0.0, |max, d| d.map(|d| f64::max(max, d)))
+            .or_else(measure)
+            .unwrap_or(src.duration)
+            .min(src.duration)
+    } else {
+        src.duration
+    };
+    if src.duration > 0.0
+        && (out.duration - src.duration > tolerance + later || too_short(shortest))
+    {
         return Err(format!(
             "it is {:.1} s long instead of {:.1} s",
             out.duration, src.duration
@@ -1922,43 +2017,99 @@ mod tests {
     #[test]
     fn embed_verdict_needs_every_stream_plus_the_new_subtitles() {
         let src = sample_4k();
+        let last = &[src.audio.last().unwrap().index][..];
         let mut out = src.clone();
-        assert!(embed_verdict(&src, &out, 0, 1, &[]).is_err());
+        assert!(embed_verdict(&src, &out, &[], 0, 1, &[], || None).is_err());
         out.subtitles.push(Default::default());
-        assert_eq!(embed_verdict(&src, &out, 0, 1, &[]), Ok(()));
+        assert_eq!(embed_verdict(&src, &out, &[], 0, 1, &[], || None), Ok(()));
         // One track removed and one resynced (dropped, its copy added).
         let mut fewer = src.clone();
         fewer.subtitles.pop();
-        assert_eq!(embed_verdict(&src, &fewer, 2, 1, &[]), Ok(()));
-        assert!(embed_verdict(&src, &fewer, 1, 1, &[]).is_err());
+        assert_eq!(embed_verdict(&src, &fewer, &[], 2, 1, &[], || None), Ok(()));
+        assert!(embed_verdict(&src, &fewer, &[], 1, 1, &[], || None).is_err());
         out.audio.pop();
         assert!(
-            embed_verdict(&src, &out, 0, 1, &[])
+            embed_verdict(&src, &out, &[], 0, 1, &[], || None)
                 .unwrap_err()
                 .contains("audio")
         );
+        assert_eq!(embed_verdict(&src, &out, last, 0, 1, &[], || None), Ok(()));
+        // Removing audio that ran past the picture shortens the file, but not
+        // to less than the picture.
+        let mut long_audio = src.clone();
+        let v = long_audio.video.as_mut().unwrap();
+        v.frame_count = Some((src.duration * v.fps) as u64);
+        long_audio.duration = src.duration * 1.1;
+        assert_eq!(
+            embed_verdict(&long_audio, &out, last, 0, 1, &[], || Some(src.duration)),
+            Ok(())
+        );
+        out.duration = src.duration * 0.9;
+        assert!(embed_verdict(&long_audio, &out, last, 0, 1, &[], || Some(src.duration)).is_err());
+        // No frame count: the streams' own lengths tell.
+        let v = long_audio.video.as_mut().unwrap();
+        v.frame_count = None;
+        v.duration = Some(src.duration);
+        for a in &mut long_audio.audio {
+            a.duration = Some(src.duration);
+        }
+        long_audio.audio.last_mut().unwrap().duration = Some(long_audio.duration);
+        assert!(embed_verdict(&long_audio, &out, last, 0, 1, &[], || None).is_err());
+        out.duration = src.duration;
+        assert_eq!(
+            embed_verdict(&long_audio, &out, last, 0, 1, &[], || None),
+            Ok(())
+        );
+        // A kept track that's just as long has to come out whole.
+        long_audio.audio[0].duration = Some(long_audio.duration);
+        assert!(embed_verdict(&long_audio, &out, last, 0, 1, &[], || None).is_err());
+        // Unknown lengths are measured in the source, never taken from the new
+        // file, which may have been cut short itself.
+        long_audio.audio[0].duration = None;
+        long_audio.video.as_mut().unwrap().duration = None;
+        let real = src.duration;
+        assert_eq!(
+            embed_verdict(&long_audio, &out, last, 0, 1, &[], || Some(real)),
+            Ok(())
+        );
+        let mut cut = out.clone();
+        cut.duration = real * 0.5;
+        cut.video.as_mut().unwrap().duration = Some(cut.duration);
+        assert!(embed_verdict(&long_audio, &cut, last, 0, 1, &[], || Some(real)).is_err());
+        assert!(embed_verdict(&long_audio, &cut, last, 0, 1, &[], || None).is_err());
+        long_audio.video.as_mut().unwrap().duration = Some(real);
+        // So does the file when the removed track wasn't the long one.
+        long_audio.audio[0].duration = None;
+        long_audio.audio.last_mut().unwrap().duration = Some(src.duration);
+        assert!(embed_verdict(&long_audio, &out, last, 0, 1, &[], || None).is_err());
         let mut short = src.clone();
         short.subtitles.push(Default::default());
         short.duration = src.duration * 0.5;
         assert!(
-            embed_verdict(&src, &short, 0, 1, &[])
+            embed_verdict(&src, &short, &[], 0, 1, &[], || None)
                 .unwrap_err()
                 .contains("long")
         );
         short.duration = src.duration - 0.5;
-        assert_eq!(embed_verdict(&src, &short, 0, 1, &[]), Ok(()));
+        assert_eq!(embed_verdict(&src, &short, &[], 0, 1, &[], || None), Ok(()));
         // A positive audio delay may make the file that much longer.
         let mut long = short.clone();
         long.duration = src.duration * 1.005 + 1.0 + 20.0;
-        assert!(embed_verdict(&src, &long, 0, 1, &[]).is_err());
-        assert_eq!(embed_verdict(&src, &long, 0, 1, &[(1, 21_500)]), Ok(()));
+        assert!(embed_verdict(&src, &long, &[], 0, 1, &[], || None).is_err());
+        assert_eq!(
+            embed_verdict(&src, &long, &[], 0, 1, &[(1, 21_500)], || None),
+            Ok(())
+        );
         // ...but it doesn't excuse a file that came out short.
         let mut cut = short.clone();
         cut.duration = src.duration * 0.995 - 1.0 - 20.0;
-        assert!(embed_verdict(&src, &cut, 0, 1, &[(1, 21_500)]).is_err());
+        assert!(embed_verdict(&src, &cut, &[], 0, 1, &[(1, 21_500)], || None).is_err());
         // A negative delay may make an audio-only file that much shorter.
-        assert_eq!(embed_verdict(&src, &cut, 0, 1, &[(1, -21_500)]), Ok(()));
-        assert!(embed_verdict(&src, &long, 0, 1, &[(1, -21_500)]).is_err());
+        assert_eq!(
+            embed_verdict(&src, &cut, &[], 0, 1, &[(1, -21_500)], || None),
+            Ok(())
+        );
+        assert!(embed_verdict(&src, &long, &[], 0, 1, &[(1, -21_500)], || None).is_err());
     }
 
     #[test]
@@ -2579,6 +2730,171 @@ mod media_tests {
         assert!((starts[pos] - 0.3).abs() < 0.05, "{starts:?}");
         assert!((0.0..0.05).contains(&starts[neg]), "{starts:?}");
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    #[ignore]
+    fn fix_tracks_removes_audio_and_moves_the_default() {
+        let t = tools();
+        let p = probe::run(&t.ffprobe, &media("sample.mkv")).unwrap();
+        let first = p.audio[0].index;
+        assert!(p.audio[0].disposition.default && p.audio.len() > 2);
+        // Alone, and with a negative delay on the last track (its place moves up).
+        for (ext, delay) in [("mkv", 0), ("mkv", -100)] {
+            let settings = EncodeSettings::default();
+            let (mut sel, _, _) = auto_select(&p, &["eng".into()], &settings);
+            sel.set_fix_audio(&p, first, false);
+            sel.audio.iter_mut().for_each(|c| c.offset_ms = 0);
+            let last = p.audio.last().unwrap().index;
+            sel.audio
+                .iter_mut()
+                .find(|c| c.index == last)
+                .unwrap()
+                .offset_ms = delay;
+            let out = std::env::temp_dir().join(format!("encoder-test-fix-audio{delay}.{ext}"));
+            let _ = std::fs::remove_file(&out);
+            let req = Request {
+                probe: p.clone(),
+                settings,
+                selection: sel,
+                output: out.clone(),
+                device: "/dev/dri/renderD128".into(),
+                crop: None,
+                crop_on_gpu: false,
+                scan: Scan::Progressive,
+                video_kbps: None,
+                dv_preserve: false,
+                hdr10plus_preserve: false,
+                mkvpropedit: false,
+                externals: Vec::new(),
+                mode: JobMode::Fix(SubsTarget::NewFile),
+                alass: None,
+                cover: Default::default(),
+                covers: Vec::new(),
+            };
+            let o = encode(&t, &req, &Cancel::default(), |_| {});
+            assert!(o.success, "{:?} {:?}", o.error, o.stderr_tail);
+            assert!(
+                o.report[0].starts_with("Removed 1 audio track"),
+                "{:?}",
+                o.report
+            );
+            let r = probe::run(&t.ffprobe, &out).unwrap();
+            let tracks = |a: &[crate::ffmpeg::probe::AudioStream]| -> Vec<_> {
+                a.iter()
+                    .map(|a| (a.codec.clone(), a.language.clone(), a.title.clone()))
+                    .collect()
+            };
+            assert_eq!(tracks(&r.audio), tracks(&p.audio[1..]));
+            let defaults: Vec<bool> = r.audio.iter().map(|a| a.disposition.default).collect();
+            assert!(
+                defaults[0] && !defaults[1..].contains(&true),
+                "{defaults:?}"
+            );
+            for (a, b) in r.audio.iter().zip(&p.audio[1..]) {
+                assert_eq!(a.disposition.comment, b.disposition.comment);
+            }
+            assert_eq!(r.subtitles.len(), p.subtitles.len());
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    /// An ffmpeg-made MKV (no frame count) whose second audio track runs past
+    /// the picture, with two subtitle tracks that are both off.
+    #[test]
+    #[ignore]
+    fn fix_tracks_removes_long_audio_in_place() {
+        let t = tools();
+        let dir = std::env::temp_dir().join("encoder-test-long-audio");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (srt, film) = (dir.join("s.srt"), dir.join("Film.mkv"));
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nHi\n").unwrap();
+        let r = std::process::Command::new(&t.ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=d=6:s=320x180:r=25")
+            .args(["-f", "lavfi", "-i", "sine=d=6"])
+            .args(["-f", "lavfi", "-i", "sine=d=20", "-i"])
+            .arg(&srt)
+            .args(["-map", "0", "-map", "1", "-map", "2", "-map", "3"])
+            .args(["-map", "3", "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "srt"])
+            .args(["-disposition:a:0", "default", "-disposition:s", "0"])
+            .args(["-default_mode", "infer_no_subs"])
+            .arg(&film)
+            .status()
+            .unwrap();
+        assert!(r.success());
+        let p = probe::run(&t.ffprobe, &film).unwrap();
+        assert!(p.duration > 19.0 && p.video.as_ref().unwrap().frame_count.is_none());
+        assert!(p.subtitles.iter().all(|s| !s.disposition.default));
+        // The packets tell how long the kept streams are, unless the file is cut.
+        let measure = |f: &Path| {
+            let kept = [p.video.as_ref().unwrap().index, p.audio[0].index];
+            crate::damage::measured_length(
+                &t.ffprobe,
+                f,
+                &kept,
+                p.duration,
+                length_tolerance(&p),
+                &Cancel::default(),
+            )
+        };
+        assert!((measure(&film).unwrap() - 6.0).abs() < 0.2);
+        let cut = dir.join("cut.mkv");
+        let bytes = std::fs::read(&film).unwrap();
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(measure(&cut), None);
+        // Timestamps that start late don't count towards the length.
+        for name in ["late.mkv", "late.mp4"] {
+            let late = dir.join(name);
+            let r = std::process::Command::new(&t.ffmpeg)
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&film)
+                .args(["-map", "0:v", "-map", "0:a", "-c", "copy"])
+                .args(["-output_ts_offset", "10"])
+                .arg(&late)
+                .status()
+                .unwrap();
+            assert!(r.success());
+            let p = probe::run(&t.ffprobe, &late).unwrap();
+            let kept = [p.video.as_ref().unwrap().index, p.audio[0].index];
+            let tolerance = length_tolerance(&p);
+            let none = Cancel::default();
+            let len = crate::damage::measured_length(
+                &t.ffprobe, &late, &kept, p.duration, tolerance, &none,
+            );
+            assert!((len.unwrap() - 6.0).abs() < 0.2, "{name}: {len:?}");
+        }
+        let settings = EncodeSettings::default();
+        let (mut sel, _, _) = auto_select(&p, &["eng".into()], &settings);
+        sel.set_fix_audio(&p, p.audio[1].index, false);
+        let req = Request {
+            probe: p.clone(),
+            settings,
+            selection: sel,
+            output: film.clone(),
+            device: "/dev/dri/renderD128".into(),
+            crop: None,
+            crop_on_gpu: false,
+            scan: Scan::Progressive,
+            video_kbps: None,
+            dv_preserve: false,
+            hdr10plus_preserve: false,
+            mkvpropedit: false,
+            externals: Vec::new(),
+            mode: JobMode::Fix(SubsTarget::Embed),
+            alass: None,
+            cover: Default::default(),
+            covers: Vec::new(),
+        };
+        let o = encode(&t, &req, &Cancel::default(), |_| {});
+        assert!(o.success, "{:?} {:?}", o.error, o.stderr_tail);
+        let now = probe::run(&t.ffprobe, &film).unwrap();
+        assert!(now.duration < 7.0);
+        assert_eq!((now.audio.len(), now.subtitles.len()), (1, 2));
+        assert!(now.subtitles.iter().all(|s| !s.disposition.default));
+        // The job gets the new file's streams, under the input's own name.
+        assert_eq!(o.replaced.as_deref(), Some(&now));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

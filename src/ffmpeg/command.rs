@@ -684,23 +684,32 @@ pub fn build_fix(
     build_fix_dropping(p, externals, &[], delays, cover, container, output)
 }
 
-/// [`build_fix`], leaving out the embedded subtitle streams in `drop_subs`
-/// (removed, or replaced by a resynced copy among `externals`).
+/// [`build_fix`], leaving out the audio and subtitle streams in `drop_tracks`
+/// (removed, or subtitles replaced by a resynced copy among `externals`).
+/// If that takes the default audio track, the first one left becomes default.
 pub fn build_fix_dropping(
     p: &ProbeInfo,
     externals: &[ExternalSub],
-    drop_subs: &[usize],
+    drop_tracks: &[usize],
     delays: &[(usize, i64)],
     cover: &crate::cover::Plan,
     container: Container,
     output: &Path,
 ) -> Result<Vec<OsString>, String> {
-    let drop_subs: Vec<usize> = drop_subs
+    let drop_tracks: Vec<usize> = drop_tracks
         .iter()
         .copied()
-        .filter(|i| p.subtitle_by_index(*i).is_some())
+        .filter(|i| p.subtitle_by_index(*i).is_some() || p.audio_by_index(*i).is_some())
         .collect();
-    let dropped = |i: usize| cover.drop.contains(&i) || drop_subs.contains(&i);
+    let audio: Vec<_> = p
+        .audio
+        .iter()
+        .filter(|t| !drop_tracks.contains(&t.index))
+        .collect();
+    if audio.is_empty() && !p.audio.is_empty() {
+        return Err("Keep at least one audio track".into());
+    }
+    let dropped = |i: usize| cover.drop.contains(&i) || drop_tracks.contains(&i);
     let covers = &cover.embed;
     if output == p.path.as_path() {
         return Err("The output file would overwrite the input".into());
@@ -709,7 +718,7 @@ pub fn build_fix_dropping(
     let delays: Vec<(usize, i64)> = delays
         .iter()
         .copied()
-        .filter(|(i, ms)| *ms != 0 && p.audio_by_index(*i).is_some())
+        .filter(|(i, ms)| *ms != 0 && audio.iter().any(|t| t.index == *i))
         .collect();
     // Covers taken out and put back unchanged (an MKV remux turns them back
     // into attachments) aren't a change on their own.
@@ -718,7 +727,7 @@ pub fn build_fix_dropping(
             .drop
             .iter()
             .any(|i| !covers.iter().any(|c| c.source == Some(*i)));
-    if ext.is_empty() && delays.is_empty() && !cover_change && drop_subs.is_empty() {
+    if ext.is_empty() && delays.is_empty() && !cover_change && drop_tracks.is_empty() {
         return Err("Nothing to fix: no subtitle files, audio delay or cover art change".into());
     }
     let mov = output
@@ -760,7 +769,7 @@ pub fn build_fix_dropping(
     // (`-map_chapters` writes the chapters themselves).
     if delays.is_empty() {
         a.add(&["-map", "0", "-map", "-0:d?"]);
-        for i in cover.drop.iter().chain(&drop_subs) {
+        for i in cover.drop.iter().chain(&drop_tracks) {
             a.kv("-map", format!("-0:{i}"));
         }
     } else {
@@ -822,12 +831,29 @@ pub fn build_fix_dropping(
         attach_covers(&mut a, covers, p.attachments);
     }
     // Packets shifted before 0 are dropped, as in `build`.
-    for (i, t) in p.audio.iter().enumerate() {
+    for (i, t) in audio.iter().enumerate() {
         if delay_of(t.index).is_some_and(|ms| ms < 0) {
             a.kv(format!("-copypriorss:a:{i}"), "0");
         }
     }
-    let first = p.subtitles.iter().filter(|s| !dropped(s.index)).count();
+    let lost_default = p
+        .audio
+        .iter()
+        .any(|t| t.disposition.default && drop_tracks.contains(&t.index));
+    if lost_default && !audio.iter().any(|t| t.disposition.default) {
+        // `+` adds to the track's own flags instead of replacing them.
+        a.kv("-disposition:a:0", "+default");
+    }
+    // Without any `-disposition`, ffmpeg itself turns the first of several
+    // subtitle tracks on when none is default. Saying so for each kept track
+    // stops that; `-` takes away one flag and leaves the track's others alone.
+    let kept_subs: Vec<_> = p.subtitles.iter().filter(|s| !dropped(s.index)).collect();
+    for (i, t) in kept_subs.iter().enumerate() {
+        if !t.disposition.default {
+            a.kv(format!("-disposition:s:{i}"), "-default");
+        }
+    }
+    let first = kept_subs.len();
     for (j, e) in ext.iter().enumerate() {
         let i = first + j;
         a.kv(format!("-c:s:{i}"), if mp4 { "mov_text" } else { "srt" });
@@ -1870,7 +1896,59 @@ mod tests {
         );
         assert!(!has(&a, &["-map", &format!("0:{s0}")]));
         assert!(has(&a, &["-map", &format!("0:{s1}")]));
-        // An index that isn't a subtitle track is ignored.
+        // Removing the default audio track hands the flag to the next one, and
+        // a delayed track's options follow its new place.
+        let mut q = p.clone();
+        for (k, t) in q.audio.iter_mut().enumerate() {
+            t.disposition.default = k == 0;
+        }
+        let fix = |drop: &[usize], delays: &[(usize, i64)]| {
+            build_fix_dropping(&q, &[], drop, delays, &Plan::default(), Container::Mkv, out)
+                .map(strings)
+        };
+        let (d, n) = (q.audio[0].index, q.audio[1].index);
+        let a = fix(&[d], &[]).unwrap();
+        assert!(has(&a, &["-map", &format!("-0:{d}")]));
+        assert!(has(&a, &["-disposition:a:0", "+default"]));
+        let a = fix(&[d], &[(n, -100), (d, 50)]).unwrap();
+        assert!(!has(&a, &["-map", &format!("0:{d}")]));
+        assert!(has(&a, &["-copypriorss:a:0", "0"]));
+        assert!(!a.contains(&"0.050".to_string()));
+        assert!(
+            !fix(&[n], &[])
+                .unwrap()
+                .contains(&"-disposition:a:0".to_string())
+        );
+        // Kept subtitles that aren't default are told to stay that way, or
+        // ffmpeg would turn the first one on.
+        let mut plain = q.clone();
+        for t in &mut plain.subtitles {
+            t.disposition.default = false;
+        }
+        plain.subtitles[1].disposition.default = true;
+        let a = strings(
+            build_fix_dropping(
+                &plain,
+                &[],
+                &[n],
+                &[],
+                &Plan::default(),
+                Container::Mkv,
+                out,
+            )
+            .unwrap(),
+        );
+        assert!(has(&a, &["-disposition:s:0", "-default"]));
+        assert!(!a.contains(&"-disposition:s:1".to_string()));
+        // ...but one audio track has to stay.
+        let all: Vec<usize> = q.audio.iter().map(|t| t.index).collect();
+        assert!(fix(&all, &[]).is_err());
+        let mut sel = crate::tracks::Selection::default();
+        for i in &all {
+            sel.set_fix_audio(&q, *i, false);
+        }
+        assert_eq!(sel.fix_audio_removed, all[..all.len() - 1]);
+        // An index that isn't an audio or subtitle track is ignored.
         assert!(
             build_fix_dropping(&p, &[], &[9999], &[], &Plan::default(), Container::Mkv, out)
                 .is_err()

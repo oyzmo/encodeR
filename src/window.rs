@@ -358,6 +358,7 @@ impl State {
                 }));
                 let mut dropped = job.selection.fix_removed();
                 dropped.extend(&resynced);
+                dropped.extend(&job.selection.fix_audio_removed);
                 return match command::build_fix_dropping(
                     &req.probe, &externals, &dropped, &delays, &plan, c, &part,
                 ) {
@@ -1074,10 +1075,10 @@ impl App {
             else {
                 return;
             };
+            let before = j.cover.clone();
             f(&mut j.cover);
-            let (save, crop) = (j.cover.save_poster, j.cover.poster_crop);
-            st.prefs.save_poster = save;
-            st.prefs.poster_crop = crop;
+            let after = j.cover.clone();
+            st.prefs.remember_cover(&before, &after);
         }
         self.save_prefs();
         self.changed(id);
@@ -1138,9 +1139,10 @@ impl App {
         };
         self.edit(id, |j| {
             j.mode = mode;
-            // Removing and resyncing embedded tracks is a fix-tracks thing.
+            // Removing and resyncing tracks in the file is a fix-tracks thing.
             if mode == JobMode::Encode {
                 j.selection.fix_subs.clear();
+                j.selection.fix_audio_removed.clear();
             }
             j.subs_ok.clear();
         });
@@ -2405,7 +2407,40 @@ impl App {
         }
     }
 
-    fn on_finished(self: &Rc<Self>, id: u64, o: Outcome) {
+    /// A fix-tracks job replaced its own input: show and use the new file.
+    fn input_replaced(&self, id: u64, p: ProbeInfo) {
+        let damaged = {
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
+            let prefs = st.prefs.preferred_languages.clone();
+            let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) else {
+                return;
+            };
+            let (mut sel, groups, qs) = tracks::auto_select(&p, &prefs, &j.settings);
+            // PGS answers already given still hold.
+            for q in &qs {
+                if let Some(keep) = st
+                    .pgs_batch
+                    .get(&(j.batch, q.family.clone()))
+                    .or_else(|| st.pgs_session.get(&q.family))
+                {
+                    sel.set_pgs(q, *keep);
+                }
+            }
+            let damaged = j.probe.as_ref().is_some_and(|p| p.damage.is_some());
+            j.input_replaced(p, sel, groups);
+            damaged
+        };
+        // Copying streams doesn't damage them, but doesn't repair them either.
+        if damaged {
+            self.check_damage(id);
+        }
+    }
+
+    fn on_finished(self: &Rc<Self>, id: u64, mut o: Outcome) {
+        if let Some(p) = o.replaced.take() {
+            self.input_replaced(id, *p);
+        }
         let name;
         {
             let mut st = self.state.borrow_mut();
@@ -2755,12 +2790,7 @@ impl App {
             for j in st.jobs.iter_mut().filter(|j| j.state == JobState::Pending) {
                 if let Some(p) = &j.probe {
                     let (mut sel, groups, qs) = tracks::auto_select(p, &prefs, &j.settings);
-                    // Lip-sync offsets are measured by hand; keep them.
-                    for c in &mut sel.audio {
-                        if let Some(old) = j.selection.audio.iter().find(|o| o.index == c.index) {
-                            c.offset_ms = old.offset_ms;
-                        }
-                    }
+                    sel.keep_manual(&j.selection);
                     j.selection = sel;
                     j.groups = groups;
                     j.pgs_pending = qs.clone();

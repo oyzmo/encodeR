@@ -702,6 +702,8 @@ pub struct Selection {
     /// Fix-tracks jobs: embedded subtitle tracks (stream index) that are
     /// removed or resynced; every other track is kept as it is.
     pub fix_subs: Vec<(usize, crate::subs::EmbeddedAction)>,
+    /// Fix-tracks jobs: audio tracks (stream index) that are removed.
+    pub fix_audio_removed: Vec<usize>,
 }
 
 impl Selection {
@@ -719,6 +721,32 @@ impl Selection {
             self.fix_subs.push((index, action));
             self.fix_subs.sort_by_key(|(i, _)| *i);
         }
+    }
+
+    /// Keep or remove audio track `index` in a fix-tracks job. The last audio
+    /// track that's left can't be removed.
+    pub fn set_fix_audio(&mut self, p: &ProbeInfo, index: usize, keep: bool) {
+        self.fix_audio_removed.retain(|i| *i != index);
+        let others_left = p
+            .audio
+            .iter()
+            .any(|a| a.index != index && !self.fix_audio_removed.contains(&a.index));
+        if !keep && others_left {
+            self.fix_audio_removed.push(index);
+            self.fix_audio_removed.sort_unstable();
+        }
+    }
+
+    /// After a new auto-selection for the same file: take over what the user
+    /// set by hand in `old` that isn't about which tracks are ticked.
+    pub fn keep_manual(&mut self, old: &Selection) {
+        for c in &mut self.audio {
+            if let Some(o) = old.audio.iter().find(|o| o.index == c.index) {
+                c.offset_ms = o.offset_ms;
+            }
+        }
+        self.fix_subs = old.fix_subs.clone();
+        self.fix_audio_removed = old.fix_audio_removed.clone();
     }
 
     /// Embedded subtitle tracks to remove, in stream order.
@@ -956,6 +984,25 @@ mod tests {
             parse_language_list("Norwegian, English, jpn, original, klingon, eng");
         assert_eq!(codes, prefs(&["nor", "eng", "jpn", "original"]));
         assert_eq!(unknown, vec!["klingon".to_string()]);
+    }
+
+    #[test]
+    fn new_auto_selection_keeps_manual_fixes() {
+        use crate::subs::EmbeddedAction;
+        let p = crate::ffmpeg::probe::tests::sample_4k();
+        let s = EncodeSettings::default();
+        let (mut old, _, _) = auto_select(&p, &["eng".into()], &s);
+        let (gone, sub) = (p.audio[1].index, p.subtitles[0].index);
+        old.set_fix_audio(&p, gone, false);
+        old.set_fix_action(sub, EmbeddedAction::Remove);
+        old.audio[0].offset_ms = 120;
+        let (mut new, _, _) = auto_select(&p, &["nor".into()], &s);
+        new.keep_manual(&old);
+        assert_eq!(new.fix_audio_removed, vec![gone]);
+        assert_eq!(new.fix_removed(), vec![sub]);
+        let shifted = old.audio[0].index;
+        let c = new.audio.iter().find(|c| c.index == shifted).unwrap();
+        assert_eq!(c.offset_ms, 120);
     }
 
     #[test]

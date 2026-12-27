@@ -396,7 +396,7 @@ impl Editor {
         settings_box.append(&crate::ui::subs::mode_group(app, id, &job));
         let alass = caps.as_ref().is_none_or(|c| c.alass.is_some());
         if let crate::subs::JobMode::Fix(target) = job.mode {
-            settings_box.append(&audio_timing_group(app, id, &job, &probe, target));
+            settings_box.append(&fix_audio_group(app, id, &job, &probe, target));
             settings_box.append(&crate::ui::subs::embedded_group(
                 app, id, &job, &probe, alass,
             ));
@@ -1688,9 +1688,9 @@ impl Editor {
     }
 }
 
-/// Fix-tracks mode: a delay button for every audio track in the file (all of
-/// them are kept). Off when the result is subtitles next to the video.
-fn audio_timing_group(
+/// Fix-tracks mode: every audio track in the file, each kept or removed, with
+/// a delay button. Neither works when the result is subtitles next to the video.
+fn fix_audio_group(
     app: &Rc<App>,
     id: u64,
     job: &Job,
@@ -1698,16 +1698,18 @@ fn audio_timing_group(
     target: crate::subs::SubsTarget,
 ) -> adw::PreferencesGroup {
     let g = adw::PreferencesGroup::new();
-    g.set_title("Audio Timing");
-    g.set_tooltip_text(Some(help::AUDIO_OFFSET));
-    // Rows stay editable next to the video too, so a delay can be reset.
+    g.set_title("Audio Tracks");
+    // Rows stay editable next to the video too, so changes can be undone.
     let remux = target.remuxes();
     g.set_description(Some(if remux {
-        "Shift a track that's out of sync; it stays a copy"
+        "Untick to remove a track; the clock shifts one that's out of sync"
     } else {
-        "Next to the video can't shift audio: pick “Replace the original file” or “Write a new file”, or reset the delays"
+        "Next to the video can't change audio: pick “Replace the original file” or “Write a new file”"
     }));
+    let removed = &job.selection.fix_audio_removed;
     for a in &p.audio {
+        let index = a.index;
+        let keep = !removed.contains(&index);
         let offset = job
             .selection
             .audio
@@ -1724,7 +1726,9 @@ fn audio_timing_group(
         if let Some(t) = a.title.as_deref().filter(|t| !t.is_empty()) {
             sub.push(t.to_string());
         }
-        if offset != 0 {
+        if !keep {
+            sub.push("Removed from the file".to_string());
+        } else if offset != 0 {
             sub.push(format!(
                 "sound {:+.2} s ({})",
                 offset as f64 / 1000.0,
@@ -1735,7 +1739,32 @@ fn audio_timing_group(
             .title(glib::markup_escape_text(&title))
             .subtitle(glib::markup_escape_text(&sub.join(" · ")))
             .build();
+        let last = keep && removed.len() + 1 >= p.audio.len();
+        let check = gtk::CheckButton::builder()
+            .active(keep)
+            .sensitive(!last)
+            .valign(gtk::Align::Center)
+            .tooltip_text(help::FIX_AUDIO_KEEP)
+            .build();
+        row.set_tooltip_text(Some(help::FIX_AUDIO_KEEP));
+        {
+            let ap = app.clone();
+            check.connect_toggled(move |c| {
+                let keep = c.is_active();
+                let ap = ap.clone();
+                glib::idle_add_local_once(move || {
+                    ap.edit(id, |j| {
+                        if let Some(p) = &j.probe {
+                            j.selection.set_fix_audio(p, index, keep);
+                        }
+                    });
+                    ap.rebuild_editor();
+                });
+            });
+        }
+        row.add_prefix(&check);
         let b = offset_button(app, id, a.index, offset);
+        b.set_sensitive(keep);
         // Rebuild when the popover closes so the subtitle shows the new delay.
         {
             let ap = app.clone();

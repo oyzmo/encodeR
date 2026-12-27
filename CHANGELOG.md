@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.17.3
+
+- *Fix tracks* with an audio track removed no longer rejects a good new file when the original's timestamps start late and it doesn't state its streams' lengths.
+- **Cancel** now works during *Checking the new file* when the disk or NAS has stopped responding.
+
+## 0.17.2
+
+- *Fix tracks* with an audio track removed no longer accepts a new file that was cut short when the source doesn't state its streams' lengths. The final check compared the new file with itself; now the kept streams are measured in the source, and if that can't be done the new file has to be as long as the original.
+- Changing the cover of a job that has replaced its original no longer switches off **Also save as poster** for files added later.
+
+## 0.17.1
+
+- After *Replace the original file*, the job now shows and uses the new file, and the changes already made are cleared. Before, **Encode Again** used the old track numbers: it failed, shifted the audio a second time, or (switched to encoding) could pick the wrong audio track.
+- Changing the preferred languages no longer undoes audio tracks unticked for removal, or subtitle tracks marked **Remove** or **Resync**, in waiting jobs.
+- *Fix tracks only* on an MKV no longer turns the first subtitle track on when none was on by default.
+- Removing an audio track that ran past the end of the picture no longer fails the final check when the file doesn't state its frame count.
+- Subtitles are no longer synced against a commentary or audio description track while a track with the film's dialogue exists, even one that is being removed.
+
+## 0.17.0
+
+- *Fix tracks only* can now remove audio tracks: untick one under *Audio Tracks* (formerly *Audio Timing*). Nothing is re-encoded. It needs *Replace the original file* or *Write a new file*, and at least one audio track has to stay. If the default track is removed, the first one left becomes the default.
+
 ## 0.16.3
 
 - A *Fix tracks* job whose only change is a **Resync** that couldn't happen (the sync failed, or there was nothing to sync against) now says so: "Nothing was changed", followed by why each track was kept. Before, it failed with a misleading "Nothing to fix" and the reason was lost.

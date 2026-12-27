@@ -927,6 +927,7 @@ pub fn external_issues(
                 SubsTarget::Sidecar if work.delays => "sidecardelay",
                 SubsTarget::Sidecar if work.cover => "sidecarcover",
                 SubsTarget::Sidecar if work.subs => "sidecarsubs",
+                SubsTarget::Sidecar if work.audio => "sidecaraudio",
                 SubsTarget::Sidecar => "sidecarclash",
                 _ => "embedcontainer",
             };
@@ -1681,6 +1682,13 @@ mod tests {
         assert_eq!(fix(SubsTarget::Sidecar, subs_work)[0].id, "sidecarsubs");
         assert!(fix(SubsTarget::Embed, subs_work).is_empty());
         assert!(fix(SubsTarget::NewFile, subs_work).is_empty());
+        // So does removing an audio track.
+        let audio_work = crate::subs::FixWork {
+            audio: true,
+            ..Default::default()
+        };
+        assert_eq!(fix(SubsTarget::Sidecar, audio_work)[0].id, "sidecaraudio");
+        assert!(fix(SubsTarget::Embed, audio_work).is_empty());
         // A new cover can't go into a .mov in place.
         let new_cover = crate::subs::FixWork {
             cover: true,

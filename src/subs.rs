@@ -223,8 +223,8 @@ pub enum JobMode {
     /// Re-encode or remux into a new file (external subtitles are muxed in).
     #[default]
     Encode,
-    /// Fix tracks only: add or sync subtitles and shift audio timing. Every
-    /// stream is copied; the video is never re-encoded.
+    /// Fix tracks only: add, sync or remove subtitles, shift or remove audio.
+    /// Every kept stream is copied; the video is never re-encoded.
     Fix(SubsTarget),
 }
 
@@ -239,12 +239,12 @@ impl JobMode {
     }
 }
 
-/// Audio delays a fix-tracks job applies: every track with an offset, selected
-/// or not, since that mode keeps every track.
+/// Audio delays a fix-tracks job applies: every track with an offset, ticked
+/// for encoding or not, except the ones that job removes.
 pub fn audio_delays(sel: &Selection) -> Vec<(usize, i64)> {
     sel.audio
         .iter()
-        .filter(|c| c.offset_ms != 0)
+        .filter(|c| c.offset_ms != 0 && !sel.fix_audio_removed.contains(&c.index))
         .map(|c| (c.index, c.offset_ms))
         .collect()
 }
@@ -263,6 +263,8 @@ pub struct FixWork {
     pub poster: bool,
     /// Embedded subtitle tracks are removed or resynced.
     pub subs: bool,
+    /// Audio tracks are removed.
+    pub audio: bool,
 }
 
 impl From<bool> for FixWork {
@@ -278,7 +280,7 @@ impl From<bool> for FixWork {
 impl FixWork {
     /// Something to remux besides subtitles.
     pub fn remux(self) -> bool {
-        self.delays || self.cover || self.subs
+        self.delays || self.cover || self.subs || self.audio
     }
 }
 
@@ -298,6 +300,9 @@ pub fn fix_problem(
         ),
         SubsTarget::Sidecar if work.subs => Err(
             "Removing or resyncing subtitles in the file needs it to be remuxed: pick “Replace the original file” or “Write a new file”.".into(),
+        ),
+        SubsTarget::Sidecar if work.audio => Err(
+            "Removing audio tracks needs the file to be remuxed: pick “Replace the original file” or “Write a new file”.".into(),
         ),
         SubsTarget::Sidecar if !subs && !work.poster => Err(NOTHING_TO_FIX.into()),
         SubsTarget::Sidecar if !subs => Ok(()),
@@ -321,7 +326,7 @@ pub fn fix_problem(
     }
 }
 
-pub const NOTHING_TO_FIX: &str = "Nothing to fix: add subtitle files (or put files like Movie.no.srt next to the video), set an audio delay on a track, or change the cover art.";
+pub const NOTHING_TO_FIX: &str = "Nothing to fix: add subtitle files (or put files like Movie.no.srt next to the video), remove a track, set an audio delay, or change the cover art.";
 
 /// Container for a fix-tracks remux: the input's own, or MKV for a new file
 /// from a container that can't hold text subtitles.
@@ -1050,8 +1055,10 @@ pub enum SyncRef {
     Audio(usize),
 }
 
-/// Prefer an embedded full text subtitle; otherwise the main selected audio
-/// track, then the first audio track.
+/// Prefer an embedded full text subtitle; otherwise an audio track with the
+/// film's dialogue: the main selected one, then the first one. Tracks a
+/// fix-tracks job removes come after the ones it keeps (they are still in the
+/// source, so they work), and commentary and audio description come last.
 pub fn sync_reference(p: &ProbeInfo, sel: &Selection) -> Option<SyncRef> {
     let text_subs: Vec<_> = p
         .subtitles
@@ -1072,10 +1079,20 @@ pub fn sync_reference(p: &ProbeInfo, sel: &Selection) -> Option<SyncRef> {
     if let Some(s) = best {
         return Some(SyncRef::Subtitle(s.index));
     }
-    sel.selected_audio()
-        .next()
+    let candidates: Vec<usize> = sel
+        .selected_audio()
         .map(|c| c.index)
-        .or_else(|| p.audio.first().map(|a| a.index))
+        .chain(p.audio.iter().map(|a| a.index))
+        .collect();
+    // The first of the lowest: `min_by_key` keeps the order within a rank.
+    candidates
+        .into_iter()
+        .min_by_key(|i| {
+            let side = p
+                .audio_by_index(*i)
+                .is_some_and(|a| tracks::is_commentary(a) || tracks::is_audio_description(a));
+            (side, sel.fix_audio_removed.contains(i))
+        })
         .map(SyncRef::Audio)
 }
 
@@ -1513,6 +1530,22 @@ mod tests {
         // Resyncing that track: it can't be its own reference.
         sel.set_fix_action(5, EmbeddedAction::Resync);
         assert_eq!(sync_reference(&p, &sel), Some(SyncRef::Audio(2)));
+        // An audio track being kept beats one being removed, whose delay is moot.
+        sel.audio[0].offset_ms = 100;
+        assert_eq!(audio_delays(&sel), vec![(2, 100)]);
+        sel.fix_audio_removed = vec![2];
+        assert_eq!(sync_reference(&p, &sel), Some(SyncRef::Audio(1)));
+        assert!(audio_delays(&sel).is_empty());
+        // Only a commentary would be left: the removed main track is still in
+        // the source and has the dialogue.
+        p.audio[0].title = Some("Director's Commentary".into());
+        assert_eq!(sync_reference(&p, &sel), Some(SyncRef::Audio(2)));
+        // Another normal track that's kept beats both.
+        p.audio.push(audio(6));
+        assert_eq!(sync_reference(&p, &sel), Some(SyncRef::Audio(6)));
+        p.audio.pop();
+        p.audio[0].title = None;
+        sel.fix_audio_removed.clear();
         assert_eq!(sel.fix_resynced(), vec![5]);
         sel.set_fix_action(3, EmbeddedAction::Remove);
         assert_eq!(sel.fix_removed(), vec![3]);

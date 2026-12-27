@@ -250,6 +250,79 @@ pub fn check(
     Ok(analyse(&r.stdout, &r.stderr, header_duration))
 }
 
+/// Where the streams end, from a listing of every packet in the file.
+#[derive(Default)]
+struct Ends {
+    /// The last end among the streams asked about.
+    kept: f64,
+    /// The last end of any stream.
+    any: f64,
+    /// Where the file's timestamps start. ffmpeg takes this off in a remux.
+    start: f64,
+}
+
+impl Ends {
+    /// One `stream_index,pts_time,dts_time,duration_time` line, or the
+    /// container's start time alone on a line.
+    fn add(&mut self, line: &str, streams: &[usize]) {
+        if !line.contains(',') {
+            self.start = field(Some(line)).unwrap_or(self.start);
+            return;
+        }
+        let mut f = line.split(',');
+        let index = f.next().and_then(|i| i.trim().parse::<usize>().ok());
+        let (pts, dts, dur) = (f.next(), f.next(), f.next());
+        let (Some(index), Some(time)) = (index, field(pts).or(field(dts))) else {
+            return;
+        };
+        let end = time + field(dur).unwrap_or(0.0);
+        self.any = self.any.max(end);
+        if streams.contains(&index) {
+            self.kept = self.kept.max(end);
+        }
+    }
+
+    /// Only trusted when the listing got to the end of the file: a read error
+    /// that cut a remux short would cut this short at the same place.
+    /// `duration` usually counts from the start time, but ffmpeg's MKVs state
+    /// the last timestamp instead; that has to match closely, or a cut file
+    /// with a late start would pass.
+    fn length(&self, duration: f64, tolerance: f64) -> Option<f64> {
+        let whole = self.any - self.start >= duration - tolerance
+            || (self.any - duration).abs() <= tolerance;
+        let kept = self.kept - self.start;
+        (self.kept > 0.0 && kept > 0.0 && whole).then_some(kept)
+    }
+}
+
+/// How far the longest of `streams` really runs, for files that don't state
+/// it. Reads the whole file (no decoding). `None` when it can't be told.
+pub fn measured_length(
+    ffprobe: &str,
+    path: &Path,
+    streams: &[usize],
+    duration: f64,
+    tolerance: f64,
+    cancel: &Cancel,
+) -> Option<f64> {
+    let mut args: Vec<OsString> = [
+        "-v",
+        "error",
+        "-show_entries",
+        "packet=stream_index,pts_time,dts_time,duration_time:format=start_time",
+        "-of",
+        "csv=p=0",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    args.push(path.as_os_str().to_owned());
+    let mut ends = Ends::default();
+    runner::run_lines(ffprobe, &args, cancel, |l| ends.add(l, streams))
+        .then(|| ends.length(duration, tolerance))
+        .flatten()
+}
+
 /// A friendlier message for files ffprobe can't open at all because they're
 /// incomplete.
 pub fn explain_probe_error(stderr: &str) -> Option<&'static str> {
@@ -281,6 +354,40 @@ mod tests {
             pos += 28_000;
         }
         s
+    }
+
+    #[test]
+    fn measured_ends_need_a_listing_that_reaches_the_end() {
+        let mut e = Ends::default();
+        for l in [
+            "0,5.96,5.92,0.04",
+            "1,N/A,6.00,0.02",
+            "2,19.98,19.98,0.02,",
+            "x",
+        ] {
+            e.add(l, &[0, 1]);
+        }
+        assert!((e.length(20.0, 1.0).unwrap() - 6.02).abs() < 1e-9);
+        // Cut short: the streams may well run on past what was read.
+        assert_eq!(e.length(40.0, 1.0), None);
+        assert_eq!(Ends::default().length(0.5, 1.0), None);
+    }
+
+    #[test]
+    fn measured_length_leaves_out_a_late_start() {
+        let mut e = Ends::default();
+        for l in ["0,15.96,15.92,0.04", "2,29.98,29.98,0.02", "10.000000"] {
+            e.add(l, &[0]);
+        }
+        // Stated as a length, and as the last timestamp (ffmpeg's MKVs).
+        for stated in [20.0, 30.0] {
+            assert!((e.length(stated, 1.0).unwrap() - 6.0).abs() < 1e-9);
+        }
+        // 5 s of a 25 s file are missing, though the last timestamp is past 25.
+        assert_eq!(e.length(25.0, 1.0), None);
+        // No start time stated.
+        e.add("N/A", &[0]);
+        assert_eq!(e.start, 10.0);
     }
 
     #[test]

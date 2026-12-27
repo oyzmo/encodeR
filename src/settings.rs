@@ -339,6 +339,24 @@ pub struct Prefs {
     pub poster_crop: bool,
 }
 
+impl Prefs {
+    /// Remember the cover switches an edit changed. One it didn't touch may
+    /// differ from the preference for the job's own reasons (the poster
+    /// switch goes off once a job has replaced its input).
+    pub fn remember_cover(
+        &mut self,
+        before: &crate::cover::CoverChoice,
+        after: &crate::cover::CoverChoice,
+    ) {
+        if after.save_poster != before.save_poster {
+            self.save_poster = after.save_poster;
+        }
+        if after.poster_crop != before.poster_crop {
+            self.poster_crop = after.poster_crop;
+        }
+    }
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -472,6 +490,30 @@ impl Prefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_changed_cover_switch_is_remembered() {
+        use crate::cover::{CoverAction, CoverChoice};
+        let mut p = Prefs {
+            save_poster: true,
+            ..Default::default()
+        };
+        // The job's own switch went off when it replaced its input.
+        let job = CoverChoice::default();
+        let new_cover = CoverChoice {
+            action: CoverAction::Replace("a.jpg".into()),
+            poster_crop: true,
+            ..job.clone()
+        };
+        p.remember_cover(&job, &new_cover);
+        assert!(p.save_poster && p.poster_crop);
+        let on = CoverChoice {
+            save_poster: true,
+            ..job.clone()
+        };
+        p.remember_cover(&on, &job);
+        assert!(!p.save_poster);
+    }
 
     #[test]
     fn auto_rate_control_follows_size_mode() {

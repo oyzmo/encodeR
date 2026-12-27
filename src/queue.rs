@@ -207,11 +207,30 @@ impl Job {
         }
     }
 
+    /// The job replaced its own input: `p` is the new file, `sel` and `groups`
+    /// its auto-selection. The edits are in the file now, so they are cleared;
+    /// a second run would apply them again, to renumbered tracks.
+    pub fn input_replaced(&mut self, p: ProbeInfo, sel: Selection, groups: Vec<LangGroup>) {
+        self.probe = Some(p);
+        self.selection = sel;
+        self.groups = groups;
+        self.pgs_pending.clear();
+        for e in &mut self.externals {
+            e.selected = false;
+        }
+        self.cover.action = Default::default();
+        self.cover.save_poster = false;
+        // Replacing the file once more needs a new OK.
+        self.subs_ok.clear();
+        self.estimate = EstimateState::None;
+    }
+
     /// What a fix-tracks run of this job does besides subtitle files.
     pub fn fix_work(&self) -> crate::subs::FixWork {
         let p = self.probe.as_ref();
         crate::subs::FixWork {
             delays: !crate::subs::audio_delays(&self.selection).is_empty(),
+            audio: !self.selection.fix_audio_removed.is_empty(),
             cover: p.is_some_and(|p| self.cover.changes_embedded(p)),
             new_cover: matches!(self.cover.action, crate::cover::CoverAction::Replace(_)),
             poster: p.is_some_and(|p| self.cover.wants_poster(p)),
@@ -485,6 +504,39 @@ mod tests {
         assert_eq!(Done.next(Start), None);
         assert_eq!(Probing.next(Start), None);
         assert_eq!(Running.next(Retry), None);
+    }
+
+    #[test]
+    fn replaced_input_clears_the_applied_edits() {
+        use crate::subs::SubsTarget;
+        let s = EncodeSettings::default();
+        let p = crate::ffmpeg::probe::tests::sample_4k();
+        let mut j = Job::new(1, 1, p.path.clone(), s.clone(), String::new());
+        let (sel, groups, _) = crate::tracks::auto_select(&p, &["eng".into()], &s);
+        j.mode = JobMode::Fix(SubsTarget::Embed);
+        j.selection = sel;
+        j.groups = groups;
+        j.probe = Some(p.clone());
+        j.selection.set_fix_audio(&p, p.audio[0].index, false);
+        j.selection.audio[1].offset_ms = 80;
+        j.externals
+            .push(ExternalSub::from_path(&p.path, "/m/F.en.srt".into(), false));
+        j.cover.action = crate::cover::CoverAction::Replace("/m/c.jpg".into());
+        j.subs_ok.push(p.path.clone());
+        assert!(j.remuxes());
+
+        let mut new = p.clone();
+        new.audio.remove(0);
+        for (k, a) in new.audio.iter_mut().enumerate() {
+            a.index = 1 + k;
+        }
+        let (sel, groups, _) = crate::tracks::auto_select(&new, &["eng".into()], &s);
+        j.input_replaced(new.clone(), sel, groups);
+        assert_eq!(j.probe.as_ref(), Some(&new));
+        // Nothing left to apply a second time.
+        assert!(!j.remuxes());
+        assert!(j.subs_ok.is_empty());
+        assert_eq!(j.selection.audio.len(), new.audio.len());
     }
 
     #[test]

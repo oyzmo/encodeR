@@ -48,16 +48,16 @@ SRT files next to the video (`Movie.no.srt`, `Movie.en.forced.srt`, `Movie.en.sd
 </details>
 
 <details>
-<summary><b>Fix tracks only (no re-encode):</b> Adds synced subtitles and fixes audio timing without re-encoding anything.</summary>
+<summary><b>Fix tracks only (no re-encode):</b> Adds synced subtitles, removes audio and subtitle tracks, and fixes audio timing without re-encoding anything.</summary>
 
-*Add Subtitles to Videos…* in the menu, or the *Job* row of any job. Adds synced subtitles and shifts out-of-sync audio, copying every stream as it is. The *Result* row picks where it goes: *Write a new file* (output folder, usual suffix), *Replace the original file* (a copy is written next to it and replaces it only after its tracks and duration check out), or *Subtitles next to the video* under Plex's naming (an existing sidecar that gets synced keeps its original as `.srt.orig`; the video isn't touched, so audio delays need one of the other two). Same from the terminal: `encoder --add-subs VIDEO [SRT|ZIP…] [--embed] [--no-sync]`.
+*Add Subtitles to Videos…* in the menu, or the *Job* row of any job. Adds synced subtitles, shifts out-of-sync audio, and removes audio or subtitle tracks you untick, copying everything else as it is. At least one audio track stays; if the default one goes, the first one left becomes the default. The *Result* row picks where it goes: *Write a new file* (output folder, usual suffix), *Replace the original file* (a copy is written next to it and replaces it only after its tracks and duration check out), or *Subtitles next to the video* under Plex's naming (an existing sidecar that gets synced keeps its original as `.srt.orig`; the video isn't touched, so audio changes and removing tracks need one of the other two). Same from the terminal: `encoder --add-subs VIDEO [SRT|ZIP…] [--embed] [--no-sync]`.
 
 </details>
 
 <details>
 <summary><b>Lip-sync:</b> Delays individual audio tracks to fix out-of-sync sources, without re-encoding them.</summary>
 
-If the source itself is out of sync, each audio track can get a delay (clock button in the track picker). It uses the same sign as mpv and VLC. With mpv installed, *Tune in mpv* opens the film on that track: Ctrl + and Ctrl − shift the sound 50 ms at a time (the same step as the spin button), and the delay follows live over mpv's IPC socket. Close mpv when the lips match. The track is read from a second, time-shifted copy of the input (`-itsoffset`), so copied tracks stay copies and Atmos is kept. A delay that stays the same through the film is covered; drift that grows over the film (a 25 vs 23.976 fps mismatch) isn't. To only fix the timing, use *Fix tracks only*: its *Audio Timing* group lists every track. A normal job that would re-encode the video just for a delay says so, with a one-click *Copy (remux only)*.
+If the source itself is out of sync, each audio track can get a delay (clock button in the track picker). It uses the same sign as mpv and VLC. With mpv installed, *Tune in mpv* opens the film on that track: Ctrl + and Ctrl − shift the sound 50 ms at a time (the same step as the spin button), and the delay follows live over mpv's IPC socket. Close mpv when the lips match. The track is read from a second, time-shifted copy of the input (`-itsoffset`), so copied tracks stay copies and Atmos is kept. A delay that stays the same through the film is covered; drift that grows over the film (a 25 vs 23.976 fps mismatch) isn't. To only fix the timing, use *Fix tracks only*: its *Audio Tracks* group lists every track. A normal job that would re-encode the video just for a delay says so, with a one-click *Copy (remux only)*.
 
 </details>
 

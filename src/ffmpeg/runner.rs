@@ -304,6 +304,47 @@ pub fn run_capture(program: &str, args: &[OsString], cancel: &Cancel) -> Result<
     })
 }
 
+/// Run a helper and hand its stdout over line by line, for listings too long
+/// to hold in memory; killed on cancel. True when it finished successfully.
+pub fn run_lines(
+    program: &str,
+    args: &[OsString],
+    cancel: &Cancel,
+    mut on_line: impl FnMut(&str),
+) -> bool {
+    let Ok(mut child) = command(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    // Read on a thread, so a stalled disk or NAS can't hold up a cancel.
+    let stdout = child.stdout.take().expect("piped");
+    let (tx, rx) = mpsc::sync_channel::<String>(1024);
+    let reader = thread::spawn(move || {
+        for line in lossy_lines(stdout) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    while !cancel.is_cancelled() {
+        match rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(line) => on_line(&line),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // Unblocks a reader that is waiting to send.
+    drop(rx);
+    let (status, cancelled) = wait_cancellable(&mut child, cancel);
+    let _ = reader.join();
+    !cancelled && status.is_some_and(|s| s.success())
+}
+
 /// `a | consumers…`: `a`'s stdout feeds every consumer (one read of a large
 /// source for several tools). A consumer that exits early ends the
 /// copy, and the run counts as failed. Consumers' stdout is concatenated.
@@ -490,6 +531,29 @@ mod tests {
         )
         .unwrap();
         assert!(!r.success && !r.cancelled);
+    }
+
+    #[test]
+    fn lines_arrive_in_order_and_a_silent_child_can_be_cancelled() {
+        let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut n = 0;
+        let ok = run_lines("seq", &os(&["5000"]), &Cancel::default(), |l| {
+            n += 1;
+            assert_eq!(l, n.to_string());
+        });
+        assert!(ok && n == 5000);
+        assert!(!run_lines("false", &[], &Cancel::default(), |_| {}));
+        // Prints nothing, like ffprobe on a stalled NAS.
+        let c = Cancel::default();
+        let c2 = c.clone();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            c2.cancel();
+        });
+        let start = Instant::now();
+        assert!(!run_lines("sleep", &os(&["20"]), &c, |_| {}));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        t.join().unwrap();
     }
 
     #[test]
