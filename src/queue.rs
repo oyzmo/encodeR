@@ -9,8 +9,8 @@ use crate::ffmpeg::probe::ProbeInfo;
 use crate::ffmpeg::progress::Progress;
 use crate::ffmpeg::vmaf::VmafResult;
 use crate::scan::{self, Scan, ScanOverride, ScanType};
-use crate::settings::{Container, EncodeSettings, Prefs};
-use crate::subs::{ExternalSub, JobMode};
+use crate::settings::{Container, EncodeSettings, Prefs, VideoCodec};
+use crate::subs::{ExternalSub, JobMode, SubsTarget};
 use crate::tracks::{LangGroup, PgsQuestion, Selection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +153,32 @@ pub struct Job {
 }
 
 impl Job {
+    /// What the job does, for the queue row, e.g. "Re-encode · HEVC".
+    pub fn kind_label(&self) -> &'static str {
+        match (self.mode, self.settings.codec) {
+            (JobMode::Fix(SubsTarget::Embed), _) => "Fix tracks · replaces original",
+            (JobMode::Fix(_), _) => "Fix tracks",
+            (JobMode::Encode, VideoCodec::Copy) => "Remux",
+            (JobMode::Encode, VideoCodec::Hevc) => "Re-encode · HEVC",
+            (JobMode::Encode, VideoCodec::Av1) => "Re-encode · AV1",
+            (JobMode::Encode, VideoCodec::H264) => "Re-encode · H.264",
+        }
+    }
+
+    /// What the job is doing while it runs.
+    pub fn verb(&self) -> &'static str {
+        match (self.mode, self.settings.codec) {
+            (JobMode::Fix(_), _) => "Fixing",
+            (JobMode::Encode, VideoCodec::Copy) => "Remuxing",
+            (JobMode::Encode, _) => "Encoding",
+        }
+    }
+
+    /// The only kind of job that changes the source file.
+    pub fn replaces_original(&self) -> bool {
+        self.mode == JobMode::Fix(SubsTarget::Embed)
+    }
+
     pub fn new(
         id: u64,
         batch: u64,
@@ -504,6 +530,28 @@ mod tests {
         assert_eq!(Done.next(Start), None);
         assert_eq!(Probing.next(Start), None);
         assert_eq!(Running.next(Retry), None);
+    }
+
+    #[test]
+    fn kind_label_names_what_the_job_does() {
+        let s = EncodeSettings::default();
+        let mut j = Job::new(1, 1, "/v/Film.mkv".into(), s, String::new());
+        assert_eq!(j.kind_label(), "Re-encode · HEVC");
+        assert_eq!(j.verb(), "Encoding");
+        assert!(!j.replaces_original());
+        j.settings.codec = VideoCodec::Copy;
+        assert_eq!(j.kind_label(), "Remux");
+        assert_eq!(j.verb(), "Remuxing");
+        // The fix-tracks mode wins over whatever codec is set.
+        for t in [SubsTarget::NewFile, SubsTarget::Sidecar] {
+            j.mode = JobMode::Fix(t);
+            assert_eq!(j.kind_label(), "Fix tracks");
+            assert!(!j.replaces_original());
+        }
+        j.mode = JobMode::Fix(SubsTarget::Embed);
+        assert_eq!(j.kind_label(), "Fix tracks · replaces original");
+        assert_eq!(j.verb(), "Fixing");
+        assert!(j.replaces_original());
     }
 
     #[test]

@@ -8,38 +8,35 @@ use gtk::glib;
 use crate::ffmpeg::probe::ProbeInfo;
 use crate::help;
 use crate::queue::Job;
+use crate::settings::VideoCodec;
 use crate::subs::{EmbeddedAction, ExtKind, ExternalSub, JobMode, SubsTarget};
 use crate::tracks;
 use crate::ui::widgets::{combo_row, spin_row, switch_row};
 use crate::window::App;
 
-/// "Re-encode or remux" vs "Fix tracks only", and where fix-tracks jobs put
-/// the result.
-pub fn mode_group(app: &Rc<App>, id: u64, job: &Job) -> adw::PreferencesGroup {
-    let g = adw::PreferencesGroup::new();
-    let modes = vec![
-        "Re-encode or remux".to_string(),
-        "Fix tracks only".to_string(),
-    ];
-    let row = combo_row(
-        "Job",
-        help::JOB_MODE,
-        &modes,
-        usize::from(job.mode.fix_only()),
-    );
-    row.set_subtitle(if job.mode.fix_only() {
-        "Subtitles, audio tracks and timing; nothing is re-encoded"
-    } else {
-        "Writes a new file"
-    });
+/// The "Re-encode" / "Fix tracks" switch at the top of the job page, and where
+/// fix-tracks jobs put the result.
+pub fn mode_box(app: &Rc<App>, id: u64, job: &Job) -> gtk::Box {
+    let vb = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let toggles = adw::ToggleGroup::builder()
+        .homogeneous(true)
+        .hexpand(true)
+        .tooltip_text(help::JOB_MODE)
+        .build();
+    toggles.add_css_class("mode-switch");
+    for (name, label) in [("encode", "Re-encode"), ("fix", "Fix tracks")] {
+        toggles.add(adw::Toggle::builder().name(name).label(label).build());
+    }
+    let fix = job.mode.fix_only();
+    toggles.set_active_name(Some(if fix { "fix" } else { "encode" }));
     let target = match job.mode {
         JobMode::Fix(t) => t,
         JobMode::Encode => app.state.borrow().prefs.subs_target,
     };
     {
         let a = app.clone();
-        row.connect_selected_notify(move |r| {
-            let mode = if r.selected() == 1 {
+        toggles.connect_active_name_notify(move |t| {
+            let mode = if t.active_name().as_deref() == Some("fix") {
                 JobMode::Fix(target)
             } else {
                 JobMode::Encode
@@ -48,8 +45,23 @@ pub fn mode_group(app: &Rc<App>, id: u64, job: &Job) -> adw::PreferencesGroup {
             glib::idle_add_local_once(move || a.set_mode(id, mode));
         });
     }
-    g.add(&row);
-    if job.mode.fix_only() {
+    vb.append(&toggles);
+    let hint = gtk::Label::builder()
+        .label(if fix {
+            "Nothing is re-encoded; video quality stays the same"
+        } else if job.settings.codec == VideoCodec::Copy {
+            "Remux only: writes a new file with the video copied as it is"
+        } else {
+            "Writes a new, smaller file; the original stays"
+        })
+        .wrap(true)
+        .justify(gtk::Justification::Center)
+        .build();
+    hint.add_css_class("dim-label");
+    vb.append(&hint);
+    if fix {
+        let g = adw::PreferencesGroup::new();
+        g.set_margin_top(6);
         let labels: Vec<String> = SubsTarget::ALL
             .iter()
             .map(|t| t.label().to_string())
@@ -71,8 +83,9 @@ pub fn mode_group(app: &Rc<App>, id: u64, job: &Job) -> adw::PreferencesGroup {
             glib::idle_add_local_once(move || a.set_mode(id, mode));
         });
         g.add(&t);
+        vb.append(&g);
     }
-    g
+    vb
 }
 
 fn summary(e: &ExternalSub, alass: bool) -> String {

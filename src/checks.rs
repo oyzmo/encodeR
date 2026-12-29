@@ -56,7 +56,7 @@ impl Fix {
             Fix::ConvertMp4Audio => "Convert those tracks".into(),
             Fix::NoCrop => "Turn off crop".into(),
             Fix::InstallAlass => "Install alass".into(),
-            Fix::TracksOnly => "Fix tracks only".into(),
+            Fix::TracksOnly => "Fix tracks".into(),
         }
     }
 }

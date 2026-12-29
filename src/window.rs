@@ -1299,7 +1299,10 @@ impl App {
         self.start_btn
             .set_sensitive(ready && !running && st.replace_pending.is_none());
         self.start_btn
-            .set_label(if running { "Encoding…" } else { "Start" });
+            .set_label(&match st.running.as_ref().and_then(|(id, _)| st.job(*id)) {
+                Some(j) => format!("{}…", j.verb()),
+                None => "Start".into(),
+            });
     }
 
     /// Called after any edit to a job's settings or tracks.
@@ -2464,12 +2467,15 @@ impl App {
             self.window.close();
             return;
         }
-        let state = self.state.borrow().job(id).map(|j| j.state);
+        let (state, verb) = match self.state.borrow().job(id) {
+            Some(j) => (Some(j.state), j.verb()),
+            None => (None, ""),
+        };
         if state == Some(JobState::Done) {
             self.start_post_vmaf(id);
         }
         match state {
-            Some(JobState::Failed) => self.toast(&format!("Encoding failed: {name}")),
+            Some(JobState::Failed) => self.toast(&format!("{verb} failed: {name}")),
             Some(JobState::Done) => self.toast(&format!("Finished: {name}")),
             Some(JobState::Cancelled) => self.toast(&format!("Cancelled: {name}")),
             _ => {}

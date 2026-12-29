@@ -249,6 +249,11 @@ impl Editor {
         content.set_margin_start(12);
         content.set_margin_end(12);
 
+        // ---- Job mode: on top, so it's clear what Start will do ----
+        let mode = crate::ui::subs::mode_box(app, id, &job);
+        mode.set_sensitive(editable);
+        content.append(&mode);
+
         // ---- Status ----
         let status = group(&job.file_name(), &video_summary(&job));
         if let Some(b) = probe.hdr.badge() {
@@ -323,11 +328,12 @@ impl Editor {
                     row.add_suffix(&btn);
                     status.add(&row);
                 }
+                let fix = job.mode.fix_only();
                 let again = adw::ActionRow::builder()
-                    .title("Encode again")
+                    .title(if fix { "Run again" } else { "Encode again" })
                     .subtitle("Or change any setting below and press Start")
                     .build();
-                let btn = gtk::Button::with_label("Encode Again");
+                let btn = gtk::Button::with_label(if fix { "Run Again" } else { "Encode Again" });
                 btn.set_valign(gtk::Align::Center);
                 btn.set_tooltip_text(Some(crate::help::ENCODE_AGAIN));
                 let a = app.clone();
@@ -393,7 +399,6 @@ impl Editor {
         let settings_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
         settings_box.set_sensitive(editable);
         content.append(&settings_box);
-        settings_box.append(&crate::ui::subs::mode_group(app, id, &job));
         let alass = caps.as_ref().is_none_or(|c| c.alass.is_some());
         if let crate::subs::JobMode::Fix(target) = job.mode {
             settings_box.append(&fix_audio_group(app, id, &job, &probe, target));
@@ -1416,7 +1421,7 @@ impl Editor {
             return;
         };
         let Some(p) = &job.probe else { return };
-        let mut parts = vec![job.stage.clone().unwrap_or_else(|| "Encoding".into())];
+        let mut parts = vec![job.stage.clone().unwrap_or_else(|| job.verb().into())];
         if let Some(pr) = &job.progress {
             bar.set_fraction(pr.fraction(p.duration));
             parts.push(format!("{:.1}%", pr.fraction(p.duration) * 100.0));

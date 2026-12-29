@@ -6,6 +6,8 @@ use gtk::gdk;
 const COMMON: &str = "
 .badge { border-radius: 999px; padding: 1px 8px; font-size: 0.8em; font-weight: bold; }
 .command-view { font-size: 0.9em; background: transparent; }
+.mode-switch toggle { padding-top: 6px; padding-bottom: 6px; font-weight: bold; }
+.mode-switch toggle:checked { background: var(--accent-bg-color); color: var(--accent-fg-color); }
 ";
 
 const LIGHT: &str = "
@@ -18,6 +20,8 @@ const LIGHT: &str = "
   --accent-bg-color: #7FA07A; --accent-fg-color: #2E2019; --accent-color: #8A6A50;
 }
 .badge { background: #DCE6DA; color: #4A3428; }
+row:selected .badge:not(.caution) { background: #FBF5EA; }
+.badge.caution { background: #F2CF8A; color: #4A3428; }
 ";
 
 const DARK: &str = "
@@ -31,6 +35,8 @@ const DARK: &str = "
   --accent-bg-color: #7FA07A; --accent-fg-color: #2E2019; --accent-color: #7FA07A;
 }
 .badge { background: #4A3428; color: #F4E7D3; }
+row:selected .badge:not(.caution) { background: #2E2019; }
+.badge.caution { background: #E0B050; color: #2E2019; }
 ";
 
 pub fn install() {

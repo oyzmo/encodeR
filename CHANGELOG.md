@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.0
+
+- It's now clear whether a job re-encodes or only fixes tracks. A **Re-encode | Fix tracks** switch at the top of the job page replaces the *Job* dropdown.
+- Every file in the queue shows what will happen to it: *Re-encode · HEVC*, *Remux* or *Fix tracks*. Jobs that replace the original file are marked in amber.
+- The Start button, messages and **Run Again** now follow the kind of job instead of always saying "encoding".
+
 ## 0.17.3
 
 - *Fix tracks* with an audio track removed no longer rejects a good new file when the original's timestamps start late and it doesn't state its streams' lengths.

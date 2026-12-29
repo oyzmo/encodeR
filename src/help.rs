@@ -68,7 +68,7 @@ pub const LANGUAGES: &str = "Languages to keep, in order, separated by commas, e
 
 pub const PGS: &str = "Image-based PGS subtitles: Plex usually burns them into the video when they're turned on, which forces a transcode. SRT is preferred.";
 
-pub const JOB_MODE: &str = "Re-encode or remux writes a new, smaller file (external subtitles are muxed in). Fix tracks only never re-encodes anything: it adds, syncs and removes subtitles, shifts out-of-sync audio and removes audio tracks you don't want, copying everything else as it is. Takes seconds to a few minutes, with no quality loss.";
+pub const JOB_MODE: &str = "Re-encode writes a new, smaller file (external subtitles are muxed in). To copy the video into a new file instead, pick Copy (remux only) as the codec. Fix tracks never re-encodes anything: it adds, syncs and removes subtitles, shifts out-of-sync audio and removes audio tracks you don't want, copying everything else as it is. Takes seconds to a few minutes, with no quality loss.";
 pub const SUBS_TARGET: &str = "Write a new file remuxes into the output folder with the usual suffix and leaves the original alone. Replace the original remuxes into a copy next to the video, checks it, and then replaces the original, so it needs free space for one more copy. Subtitles next to the video only writes Movie.no.srt (Plex picks it up, takes seconds); the video isn't touched, so audio can't be delayed or removed that way.";
 pub const EXTERNAL_SUBS: &str = "SRT files from outside the video. Language and kind are read from names like Movie.no.srt, Movie.en.forced.srt or Movie.en.sdh.srt; change them if they're wrong. Files next to the video are added automatically.";
 pub const SUB_LANGUAGE: &str =

@@ -13,6 +13,7 @@ pub struct JobRow {
     info: gtk::Label,
     status: gtk::Label,
     badge: gtk::Label,
+    kind: gtk::Label,
     progress: gtk::ProgressBar,
     warn: gtk::Image,
     pub button: gtk::Button,
@@ -64,6 +65,12 @@ impl JobRow {
         let badge = gtk::Label::new(None);
         badge.add_css_class("badge");
         badge.set_valign(gtk::Align::Center);
+        let kind = gtk::Label::builder()
+            .halign(gtk::Align::Start)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .visible(false)
+            .build();
+        kind.add_css_class("badge");
         let status = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -88,6 +95,7 @@ impl JobRow {
         text.set_hexpand(true);
         text.append(&top);
         text.append(&info_line);
+        text.append(&kind);
         text.append(&status);
         text.append(&progress);
         let outer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -104,6 +112,7 @@ impl JobRow {
             info,
             status,
             badge,
+            kind,
             progress,
             warn,
             button,
@@ -136,9 +145,17 @@ impl JobRow {
         let badge = (!badge.is_empty()).then(|| badge.join(" · "));
         self.badge.set_visible(badge.is_some());
         self.badge.set_label(badge.as_deref().unwrap_or(""));
+        self.kind.set_visible(job.probe.is_some());
+        self.kind.set_label(job.kind_label());
+        if job.replaces_original() {
+            self.kind.add_css_class("caution");
+        } else {
+            self.kind.remove_css_class("caution");
+        }
         let mut status = job.state.label().to_string();
         match job.state {
             JobState::Running => {
+                status = job.verb().to_string();
                 if let Some(s) = &job.stage {
                     status = s.clone();
                 }
@@ -205,7 +222,7 @@ impl JobRow {
             _ => self.warn.set_visible(false),
         }
         let (icon, tip) = if job.state == JobState::Running {
-            ("process-stop-symbolic", "Cancel encoding")
+            ("process-stop-symbolic", "Cancel this job")
         } else {
             ("window-close-symbolic", "Remove from queue")
         };
